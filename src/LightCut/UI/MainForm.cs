@@ -1,0 +1,705 @@
+using System.IO;
+using System.Security.Cryptography;
+using System.Text;
+using LightCut.Core;
+using LightCut.UI.Dialogs;
+
+namespace LightCut.UI;
+
+public sealed class MainForm : Form
+{
+    private Project _project = Project.CreateDefault();
+    private readonly UndoStack _undo = new();
+    private string? _projectPath;
+    private bool _dirty;
+    private bool _previewBusy;
+    private string? _previewFile;
+    private CancellationTokenSource? _previewCts;
+
+    private readonly Panel _topBar = new() { BackColor = Theme.Panel };
+    private readonly Button _btnNew = Theme.CreateButton("新建", false, 66);
+    private readonly Button _btnOpen = Theme.CreateButton("打开", false, 66);
+    private readonly Button _btnSave = Theme.CreateButton("保存", false, 66);
+    private readonly Button _btnImport = Theme.CreateButton("导入素材", false, 86);
+    private readonly Label _titleLabel = new() { Font = Theme.Title, ForeColor = Theme.Text, AutoSize = false, BackColor = Color.Transparent, TextAlign = ContentAlignment.MiddleCenter };
+    private readonly Button _btnExport = Theme.CreateButton("导出视频", true, 96);
+    private readonly Button _btnSettings = Theme.CreateButton("设置", false, 66);
+
+    private readonly MediaBin _mediaBin = new();
+    private readonly PreviewPanel _preview = new();
+    private readonly InspectorPanel _inspector = new();
+
+    private readonly Panel _timelineBar = new() { BackColor = Theme.Panel };
+    private readonly Button _btnAddVideo = Small("＋视频轨", 80);
+    private readonly Button _btnAddAudio = Small("＋音频轨", 80);
+    private readonly Button _btnTidy = Small("整理空轨", 80);
+    private readonly Button _btnSplit = Small("分割 S", 68);
+    private readonly Button _btnDelete = Small("删除", 56);
+    private readonly Button _btnDuplicate = Small("复制", 56);
+    private readonly Button _btnZoomOut = Small("－", 30);
+    private readonly Button _btnZoomIn = Small("＋", 30);
+    private readonly Button _btnFit = Small("适应", 50);
+    private readonly CheckBox _chkSnap = new() { Text = "吸附", Font = Theme.UiSmall, ForeColor = Theme.TextDim, BackColor = Color.Transparent, AutoSize = true, Checked = true };
+    private readonly Label _durationLabel = new() { Font = Theme.MonoSmall, ForeColor = Theme.TextDim, AutoSize = false, BackColor = Color.Transparent, TextAlign = ContentAlignment.MiddleRight };
+
+    private readonly TimelineControl _timeline = new();
+
+    private readonly Panel _statusBar = new() { BackColor = Theme.Panel };
+    private readonly Label _statusLabel = new() { Text = "就绪", Font = Theme.UiSmall, ForeColor = Theme.TextDim, AutoSize = false, BackColor = Color.Transparent };
+    private readonly Label _ffmpegLabel = new() { Font = Theme.UiSmall, ForeColor = Theme.TextDim, AutoSize = false, BackColor = Color.Transparent, TextAlign = ContentAlignment.MiddleRight };
+
+    private bool _closingConfirmed;
+
+    public MainForm(string? initialProject = null)
+    {
+        Text = "LightCut 轻剪";
+        BackColor = Theme.Bg;
+        Width = 1420;
+        Height = 880;
+        MinimumSize = new Size(1150, 700);
+        StartPosition = FormStartPosition.CenterScreen;
+        DoubleBuffered = true;
+        KeyPreview = true;
+
+        BuildTopBar();
+        BuildTimelineBar();
+
+        Controls.AddRange(new Control[]
+        {
+            _topBar, _mediaBin, _preview, _inspector, _timelineBar, _timeline, _statusBar
+        });
+        _topBar.Controls.AddRange(new Control[] { _btnNew, _btnOpen, _btnSave, _btnImport, _titleLabel, _btnExport, _btnSettings });
+        _timelineBar.Controls.AddRange(new Control[]
+        {
+            _btnAddVideo, _btnAddAudio, _btnTidy, _btnSplit, _btnDelete, _btnDuplicate,
+            _btnZoomOut, _btnZoomIn, _btnFit, _chkSnap, _durationLabel
+        });
+        _statusBar.Controls.AddRange(new Control[] { _statusLabel, _ffmpegLabel });
+
+        WireEvents();
+        BindProject(_project, resetScroll: true);
+        RefreshFfmpegStatus();
+        UpdateTitle();
+
+        if (!string.IsNullOrWhiteSpace(initialProject)) LoadProjectFile(initialProject);
+    }
+
+    private static Button Small(string text, int width)
+    {
+        var b = Theme.CreateButton(text, false, width);
+        b.Height = 26;
+        b.Font = Theme.UiSmall;
+        return b;
+    }
+
+    private void BuildTopBar()
+    {
+        foreach (var b in new[] { _btnNew, _btnOpen, _btnSave, _btnImport, _btnExport, _btnSettings })
+            b.Height = 30;
+    }
+
+    private void BuildTimelineBar()
+    {
+        _chkSnap.Margin = new Padding(0);
+        _chkSnap.Checked = true;
+        _chkSnap.CheckedChanged += (_, _) => _timeline.SnapEnabled = _chkSnap.Checked;
+    }
+
+    private void WireEvents()
+    {
+        _btnNew.Click += (_, _) => NewProject();
+        _btnOpen.Click += (_, _) => OpenProject();
+        _btnSave.Click += (_, _) => SaveProject(false);
+        _btnImport.Click += (_, _) => ImportMedia();
+        _btnExport.Click += (_, _) => ExportProject();
+        _btnSettings.Click += (_, _) => ShowSettingsMenu();
+
+        _mediaBin.ItemActivated += (_, item) => AddFromBin(item);
+        _mediaBin.StatusMessage += (_, text) => SetStatus(text);
+        _mediaBin.ItemsChanged += (_, _) => { };
+
+        _timeline.SelectionChanged += (_, _) =>
+        {
+            var clip = _timeline.SelectedClip;
+            var located = clip == null ? null : _project.Locate(clip.Id);
+            _inspector.SetClip(clip);
+            _inspector.SetProject(_project);
+        };
+        _timeline.PlayheadChanged += (_, _) => UpdateDurationLabel();
+        _timeline.BeginEdit += (_, _) => PushUndo();
+        _timeline.Changed += (_, _) => OnProjectEdited();
+        _timeline.StatusMessage += (_, text) => SetStatus(text);
+        _timeline.ClipActivated += (_, clip) =>
+        {
+            if (_preview.HasMedia) _preview.Position = clip.TimelineStart;
+        };
+
+        _inspector.BeginEdit += (_, _) => PushUndo();
+        _inspector.Changed += (_, _) =>
+        {
+            OnProjectEdited(rebindInspector: false);
+            _timeline.Invalidate();
+        };
+        _inspector.ProjectSettingsRequested += (_, _) => ShowProjectSettings();
+
+        _preview.RenderRequested += (_, _) => _ = GeneratePreviewAsync();
+
+        _btnAddVideo.Click += (_, _) => AddTrack(TrackKind.Video);
+        _btnAddAudio.Click += (_, _) => AddTrack(TrackKind.Audio);
+        _btnTidy.Click += (_, _) => TidyTracks();
+        _btnSplit.Click += (_, _) => { PushUndo(); if (!_timeline.SplitAtPlayhead()) UndoLastRecord(); };
+        _btnDelete.Click += (_, _) => { PushUndo(); if (!_timeline.DeleteSelected()) UndoLastRecord(); };
+        _btnDuplicate.Click += (_, _) => { PushUndo(); if (!_timeline.DuplicateSelected()) UndoLastRecord(); };
+        _btnZoomOut.Click += (_, _) => _timeline.Zoom = _timeline.Zoom / 1.25;
+        _btnZoomIn.Click += (_, _) => _timeline.Zoom = _timeline.Zoom * 1.25;
+        _btnFit.Click += (_, _) => _timeline.ZoomToFit();
+
+        _timeline.SnapEnabled = true;
+    }
+
+
+    private void UndoLastRecord()
+    {
+        // 如果刚才的编辑没有产生实际变化，撤销栈顶的那条记录即可
+        _undo.Undo(ProjectIO.Serialize(_project));
+    }
+
+    private void ShowSettingsMenu()
+    {
+        var menu = new ContextMenuStrip
+        {
+            BackColor = Theme.PanelAlt,
+            ForeColor = Theme.Text,
+            ShowImageMargin = false,
+            Renderer = new DarkMenuRenderer()
+        };
+        var projectItem = new ToolStripMenuItem("项目设置（分辨率 / 帧率）");
+        projectItem.Click += (_, _) => ShowProjectSettings();
+        var ffmpegItem = new ToolStripMenuItem("FFmpeg 设置");
+        ffmpegItem.Click += (_, _) => ShowFfmpegSetup();
+        var cacheItem = new ToolStripMenuItem("打开预览缓存目录");
+        cacheItem.Click += (_, _) => OpenPreviewCache();
+        var aboutItem = new ToolStripMenuItem("关于 LightCut");
+        aboutItem.Click += (_, _) => ShowAbout();
+        menu.Items.AddRange(new ToolStripItem[] { projectItem, ffmpegItem, new ToolStripSeparator(), cacheItem, aboutItem });
+        menu.Show(_btnSettings, new Point(0, _btnSettings.Height));
+    }
+
+    private void BindProject(Project project, bool resetScroll)
+    {
+        _project = project;
+        _timeline.Project = project;
+        _timeline.SelectedClipId = null;
+        _inspector.SetClip(null);
+        _inspector.SetProject(project);
+        if (resetScroll) _timeline.ZoomToFit();
+        UpdateDurationLabel();
+        UpdateTitle();
+        _preview.ClearPreview("项目已载入，点『生成预览』查看效果");
+    }
+
+    private void UpdateTitle()
+    {
+        var name = _project.Name;
+        _titleLabel.Text = _dirty ? $"{name}  •" : name;
+        Text = $"LightCut 轻剪 - {(string.IsNullOrEmpty(_projectPath) ? name : Path.GetFileName(_projectPath))}{(_dirty ? " *" : "")}";
+        _btnSave.Enabled = true;
+    }
+
+    private void UpdateDurationLabel()
+    {
+        _durationLabel.Text = $"总时长 {Theme.ShortTime(_project.Duration)}";
+        _ffmpegLabel.Text = FFmpegLocator.Instance.IsAvailable ? "FFmpeg 就绪" : "FFmpeg 未就绪";
+    }
+
+    private void SetStatus(string text)
+    {
+        _statusLabel.Text = text;
+    }
+
+    private void RefreshFfmpegStatus()
+    {
+        var available = FFmpegLocator.Instance.IsAvailable;
+        _ffmpegLabel.ForeColor = available ? Theme.TextFaint : Theme.Danger;
+        _ffmpegLabel.Text = available ? "FFmpeg 已就绪" : "FFmpeg 未就绪 · 点设置";
+        if (!available) SetStatus("还没有 FFmpeg，先到『设置 → FFmpeg 设置』下载或指定");
+    }
+
+    private void PushUndo()
+    {
+        _undo.Record(ProjectIO.Serialize(_project));
+    }
+
+    private void OnProjectEdited(bool rebindInspector = true)
+    {
+        _dirty = true;
+        UpdateTitle();
+        UpdateDurationLabel();
+        if (rebindInspector)
+        {
+            _inspector.SetClip(_timeline.SelectedClip);
+            _inspector.SetProject(_project);
+        }
+        if (_preview.HasMedia) _preview.SetStatus("预览已过期");
+        _timeline.Invalidate();
+    }
+
+    private void MarkPreviewStale()
+    {
+        if (_preview.HasMedia) _preview.SetStatus("预览已过期");
+    }
+
+    // ---------------- 命令 ----------------
+
+    private void NewProject()
+    {
+        if (!ConfirmDiscard()) return;
+        _projectPath = null;
+        _dirty = false;
+        _undo.Clear();
+        _mediaBin.Clear();
+        BindProject(Project.CreateDefault(), true);
+        SetStatus("已新建项目");
+    }
+
+    private bool ConfirmDiscard()
+    {
+        if (!_dirty) return true;
+        var result = MessageBox.Show(this, "当前项目有未保存的修改，要先保存吗？", "LightCut",
+            MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+        if (result == DialogResult.Cancel) return false;
+        if (result == DialogResult.Yes) return SaveProject(false);
+        return true;
+    }
+
+    private void OpenProject()
+    {
+        if (!ConfirmDiscard()) return;
+        using var dialog = new OpenFileDialog
+        {
+            Filter = "LightCut 项目 (*.lcproj)|*.lcproj|所有文件 (*.*)|*.*",
+            Title = "打开项目"
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        LoadProjectFile(dialog.FileName);
+    }
+
+    private void LoadProjectFile(string fileName)
+    {
+        try
+        {
+            var project = ProjectIO.Load(fileName);
+            _projectPath = fileName;
+            _dirty = false;
+            _undo.Clear();
+            _mediaBin.Clear();
+            BindProject(project, true);
+
+            var sources = project.Tracks.SelectMany(t => t.Clips).Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase);
+            _mediaBin.AddFiles(sources.Where(File.Exists));
+            SetStatus("已打开 " + Path.GetFileName(fileName));
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "打开失败：" + ex.Message, "LightCut", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private bool SaveProject(bool saveAs)
+    {
+        var path = _projectPath;
+        if (saveAs || string.IsNullOrEmpty(path))
+        {
+            using var dialog = new SaveFileDialog
+            {
+                Filter = "LightCut 项目 (*.lcproj)|*.lcproj",
+                FileName = string.IsNullOrEmpty(_project.Name) ? "未命名项目.lcproj" : _project.Name + ".lcproj",
+                Title = "保存项目"
+            };
+            if (dialog.ShowDialog(this) != DialogResult.OK) return false;
+            path = dialog.FileName;
+        }
+
+        try
+        {
+            _project.Name = Path.GetFileNameWithoutExtension(path);
+            ProjectIO.Save(_project, path);
+            _projectPath = path;
+            _dirty = false;
+            UpdateTitle();
+            SetStatus("已保存 " + Path.GetFileName(path));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, "保存失败：" + ex.Message, "LightCut", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
+        }
+    }
+
+    private void ImportMedia()
+    {
+        using var dialog = new OpenFileDialog
+        {
+            Filter = "媒体文件|*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.mp3;*.wav;*.m4a;*.aac;*.flac;*.ogg|所有文件 (*.*)|*.*",
+            Multiselect = true,
+            Title = "导入素材"
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        _mediaBin.AddFiles(dialog.FileNames);
+    }
+
+    private void AddFromBin(MediaBin.Item item)
+    {
+        if (item.Info == null) return;
+        PushUndo();
+        _timeline.AddClipToAppropriate(item.Path, item.Info, _timeline.PlayheadTime);
+        OnProjectEdited();
+    }
+
+    private void AddTrack(TrackKind kind)
+    {
+        PushUndo();
+        _project.AddTrack(kind);
+        _timeline.Project = _project;
+        _timeline.ZoomToFit();
+        OnProjectEdited();
+        SetStatus(kind == TrackKind.Video ? "已添加视频轨" : "已添加音频轨");
+    }
+
+    private void TidyTracks()
+    {
+        PushUndo();
+        var removed = 0;
+        foreach (var kind in new[] { TrackKind.Video, TrackKind.Audio })
+        {
+            var empty = _project.Tracks.Where(t => t.Kind == kind && t.Clips.Count == 0).ToList();
+            var keep = 1;
+            foreach (var track in empty)
+            {
+                if (_project.Tracks.Count(t => t.Kind == kind) - removed <= keep) break;
+                _project.Tracks.Remove(track);
+                removed++;
+            }
+        }
+        _timeline.Project = _project;
+        OnProjectEdited();
+        SetStatus(removed > 0 ? $"已清理 {removed} 条空轨" : "没有可清理的空轨");
+    }
+
+    private void ShowProjectSettings()
+    {
+        using var dialog = new ProjectSettingsDialog(_project);
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        PushUndo();
+        _project.Width = dialog.OutputWidth;
+        _project.Height = dialog.OutputHeight;
+        _project.Fps = dialog.Fps;
+        _project.BackgroundColor = dialog.BackgroundColor;
+        OnProjectEdited();
+        SetStatus($"输出规格已改为 {_project.Width}×{_project.Height} @ {_project.Fps:0.##}fps");
+    }
+
+    private void ShowFfmpegSetup()
+    {
+        using var dialog = new FfmpegSetupDialog();
+        dialog.ShowDialog(this);
+        RefreshFfmpegStatus();
+        UpdateDurationLabel();
+    }
+
+    private void ExportProject()
+    {
+        if (_project.IsEmpty)
+        {
+            MessageBox.Show(this, "时间线是空的，先放几个片段进去。", "LightCut", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (!FFmpegLocator.Instance.IsAvailable)
+        {
+            ShowFfmpegSetup();
+            if (!FFmpegLocator.Instance.IsAvailable) return;
+        }
+
+        using var dialog = new ExportDialog(_project, _projectPath);
+        dialog.ShowDialog(this);
+    }
+
+    private string PreviewDirectory
+    {
+        get
+        {
+            var dir = Path.Combine(FFmpegLocator.UserDataDir, "previews");
+            Directory.CreateDirectory(dir);
+            return dir;
+        }
+    }
+
+    private string ComputeProjectHash()
+    {
+        var payload = ProjectIO.Serialize(_project) + $"|{_preview.Width}x{_preview.Height}";
+        using var sha = SHA1.Create();
+        var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(payload));
+        return Convert.ToHexString(hash)[..16].ToLowerInvariant();
+    }
+
+    private async Task GeneratePreviewAsync()
+    {
+        if (_previewBusy) return;
+        if (_project.IsEmpty)
+        {
+            SetStatus("时间线是空的，先放几个片段");
+            return;
+        }
+        if (!FFmpegLocator.Instance.IsAvailable)
+        {
+            ShowFfmpegSetup();
+            if (!FFmpegLocator.Instance.IsAvailable) return;
+        }
+
+        var hash = ComputeProjectHash();
+        var path = Path.Combine(PreviewDirectory, $"p_{hash}.mp4");
+        if (File.Exists(path))
+        {
+            _previewFile = path;
+            _preview.LoadPreview(path, _timeline.PlayheadTime);
+            _preview.SetStatus("代理预览 · 已是最新");
+            SetStatus("预览已就绪");
+            return;
+        }
+
+        _previewBusy = true;
+        _previewCts = new CancellationTokenSource();
+        _preview.SetStatus("正在生成预览 0%");
+        SetStatus("正在渲染低清代理…");
+        _btnExport.Enabled = false;
+
+        var progress = new Progress<RenderProgressInfo>(p =>
+        {
+            if (p.Fraction >= 0) _preview.SetStatus($"正在生成预览 {p.Fraction * 100:0}%");
+        });
+
+        try
+        {
+            var result = await RenderEngine.RenderAsync(_project, new RenderOptions
+            {
+                OutputPath = path,
+                Preview = true,
+                PreviewHeight = 480,
+                Preset = "ultrafast",
+                Crf = 30
+            }, progress, _previewCts.Token);
+
+            if (result.Success && File.Exists(path))
+            {
+                _previewFile = path;
+                _preview.LoadPreview(path, _timeline.PlayheadTime);
+                SetStatus($"预览完成（{result.Duration:0.#} 秒，耗时 {result.Elapsed.TotalSeconds:0.#} 秒）");
+            }
+            else
+            {
+                _preview.SetStatus("预览生成失败", true);
+                SetStatus("预览生成失败：" + result.Message);
+                MessageBox.Show(this, result.Message + "\n\n" + Tail(result.Log), "预览失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+        catch (Exception ex)
+        {
+            _preview.SetStatus("预览生成失败", true);
+            SetStatus("预览生成失败：" + ex.Message);
+        }
+        finally
+        {
+            _previewBusy = false;
+            _previewCts?.Dispose();
+            _previewCts = null;
+            _btnExport.Enabled = true;
+        }
+    }
+
+    private static string Tail(string text, int lines = 6)
+    {
+        var all = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+        return string.Join("\n", all.Skip(Math.Max(0, all.Length - lines)));
+    }
+
+    private void OpenPreviewCache()
+    {
+        try
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = PreviewDirectory,
+                UseShellExecute = true
+            });
+        }
+        catch
+        {
+            // 忽略
+        }
+    }
+
+    private void ShowAbout()
+    {
+        MessageBox.Show(this,
+            "LightCut 轻剪 1.0\n\n本地运行的轻量化视频剪辑器。\n只做四件事：拼接、裁剪、变速、多轨混音。\n\n渲染引擎：FFmpeg\n界面：.NET 9 + WinForms",
+            "关于 LightCut", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    private void Undo()
+    {
+        var state = _undo.Undo(ProjectIO.Serialize(_project));
+        if (state == null) { SetStatus("没有可撤销的操作"); return; }
+        ApplySnapshot(state);
+        SetStatus("已撤销");
+    }
+
+    private void Redo()
+    {
+        var state = _undo.Redo(ProjectIO.Serialize(_project));
+        if (state == null) { SetStatus("没有可重做的操作"); return; }
+        ApplySnapshot(state);
+        SetStatus("已重做");
+    }
+
+    private void ApplySnapshot(string json)
+    {
+        var project = ProjectIO.Deserialize(json);
+        _dirty = true;
+        _timeline.Project = project;
+        _project = project;
+        _timeline.SelectedClipId = null;
+        _inspector.SetClip(null);
+        _inspector.SetProject(project);
+        UpdateTitle();
+        UpdateDurationLabel();
+    }
+
+    // ---------------- 布局 ----------------
+
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        LayoutUi();
+    }
+
+    private void LayoutUi()
+    {
+        var w = ClientSize.Width;
+        var h = ClientSize.Height;
+        const int topHeight = 48;
+        const int statusHeight = 24;
+        const int leftWidth = 238;
+        const int rightWidth = 296;
+
+        var timelineTotal = Math.Clamp((int)(h * 0.38), 240, 460);
+        var middleHeight = h - topHeight - statusHeight - timelineTotal;
+
+        _topBar.SetBounds(0, 0, w, topHeight);
+        _mediaBin.SetBounds(0, topHeight, leftWidth, middleHeight);
+        _inspector.SetBounds(w - rightWidth, topHeight, rightWidth, middleHeight);
+        _preview.SetBounds(leftWidth, topHeight, w - leftWidth - rightWidth, middleHeight);
+
+        _timelineBar.SetBounds(0, topHeight + middleHeight, w, 36);
+        _timeline.SetBounds(0, topHeight + middleHeight + 36, w, timelineTotal - 36);
+        _statusBar.SetBounds(0, h - statusHeight, w, statusHeight);
+        _statusLabel.SetBounds(14, 3, w - 300, 18);
+        _ffmpegLabel.SetBounds(w - 290, 3, 276, 18);
+
+        var x = 16;
+        foreach (var b in new[] { _btnNew, _btnOpen, _btnSave, _btnImport })
+        {
+            b.Location = new Point(x, 9);
+            x += b.Width + 8;
+        }
+
+        _titleLabel.SetBounds(x + 10, 9, Math.Max(120, w - x - 10 - 260), 30);
+
+        _btnExport.Location = new Point(w - 16 - _btnExport.Width, 9);
+        _btnSettings.Location = new Point(_btnExport.Left - 8 - _btnSettings.Width, 9);
+
+        var tx = 12;
+        foreach (var b in new[] { _btnAddVideo, _btnAddAudio, _btnTidy, _btnSplit, _btnDelete, _btnDuplicate })
+        {
+            b.Location = new Point(tx, 5);
+            tx += b.Width + 6;
+            if (b == _btnTidy) tx += 8;
+        }
+
+        _btnFit.Location = new Point(w - 12 - _btnFit.Width, 5);
+        _btnZoomIn.Location = new Point(_btnFit.Left - 4 - _btnZoomIn.Width, 5);
+        _btnZoomOut.Location = new Point(_btnZoomIn.Left - 4 - _btnZoomOut.Width, 5);
+        _chkSnap.Location = new Point(_btnZoomOut.Left - 56, 10);
+        _durationLabel.SetBounds(_btnZoomOut.Left - 196, 5, 130, 26);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        using var pen = new Pen(Theme.BorderSoft);
+        var top = _topBar.Bottom;
+        e.Graphics.DrawLine(pen, 0, top - 1, ClientSize.Width, top - 1);
+        e.Graphics.DrawLine(pen, 0, _timelineBar.Top, ClientSize.Width, _timelineBar.Top);
+    }
+
+    // ---------------- 键盘 ----------------
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.Space)
+        {
+            _preview.TogglePlay();
+            return true;
+        }
+        if (keyData == Keys.Delete)
+        {
+            PushUndo();
+            if (_timeline.DeleteSelected()) return true;
+            UndoLastRecord();
+        }
+        if (keyData == (Keys.Control | Keys.Z)) { Undo(); return true; }
+        if (keyData == (Keys.Control | Keys.Y)) { Redo(); return true; }
+        if (keyData == (Keys.Control | Keys.S)) { SaveProject(false); return true; }
+        if (keyData == (Keys.Control | Keys.O)) { OpenProject(); return true; }
+        if (keyData == (Keys.Control | Keys.N)) { NewProject(); return true; }
+        if (keyData == (Keys.Control | Keys.E)) { ExportProject(); return true; }
+        if (keyData == (Keys.Control | Keys.I)) { ImportMedia(); return true; }
+        if (keyData == Keys.S)
+        {
+            PushUndo();
+            if (!_timeline.SplitAtPlayhead()) UndoLastRecord();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!_closingConfirmed && !ConfirmDiscard())
+        {
+            e.Cancel = true;
+            return;
+        }
+        _closingConfirmed = true;
+        _previewCts?.Cancel();
+        base.OnFormClosing(e);
+    }
+
+    private sealed class DarkMenuRenderer : ToolStripProfessionalRenderer
+    {
+        public DarkMenuRenderer() : base(new DarkColors()) { }
+
+        private sealed class DarkColors : ProfessionalColorTable
+        {
+            public override Color MenuItemSelected => Theme.PanelHover;
+            public override Color MenuItemSelectedGradientBegin => Theme.PanelHover;
+            public override Color MenuItemSelectedGradientEnd => Theme.PanelHover;
+            public override Color MenuItemBorder => Theme.Accent;
+            public override Color MenuBorder => Theme.Border;
+            public override Color ToolStripDropDownBackground => Theme.PanelAlt;
+            public override Color ImageMarginGradientBegin => Theme.PanelAlt;
+            public override Color ImageMarginGradientMiddle => Theme.PanelAlt;
+            public override Color ImageMarginGradientEnd => Theme.PanelAlt;
+        }
+    }
+}

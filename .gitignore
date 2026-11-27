@@ -1,0 +1,16 @@
+# 构建产物
+bin/
+obj/
+dist/
+*.user
+*.suo
+*.ncb
+*.sdf
+.vs/
+
+# 本地测试与工具（含 FFmpeg 二进制、测试素材、截图）
+.tools/
+
+# 预览缓存 / 崩溃日志（正常情况下不会出现在仓库里）
+*.log
+*.part.mp4

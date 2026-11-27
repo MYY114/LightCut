@@ -16,7 +16,8 @@
     <Product>LightCut</Product>
     <Description>本地运行的轻量化视频剪辑器</Description>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
-    <ApplicationIcon />
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
   </PropertyGroup>
 
 </Project>
+

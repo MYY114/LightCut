@@ -26,7 +26,21 @@ LightCut 就只保留这些：**没有转场库、没有滤镜商店、没有关
 
 ## 快速开始
 
-### 直接用（推荐）
+### 方式一：安装包（推荐）
+
+到 [Releases](https://github.com/MYY114/LightCut/releases) 下载 `LightCut-1.0.0-Setup.exe`（约 2.5 MB），双击安装：
+
+- 默认装进当前用户目录，不需要管理员权限，也不会污染系统盘
+- 自动创建开始菜单与桌面快捷方式，之后可在「设置 → 应用」里正常卸载
+- 安装时会检测 .NET 9 桌面运行时，缺了会提示并打开微软官方下载页
+
+![安装向导](docs/installer.png)
+
+### 方式二：免安装压缩包
+
+下载 `LightCut-1.0.0-win-x64.zip`，解压后直接双击 `LightCut.exe`。
+
+### 方式三：自己构建
 
 ```powershell
 .\build.ps1                 # 发布到 dist\LightCut-1.0.0-win-x64\
@@ -45,6 +59,15 @@ LightCut 就只保留这些：**没有转场库、没有滤镜商店、没有关
 dotnet build src\LightCut\LightCut.csproj -c Release
 dotnet run --project src\LightCut\LightCut.csproj
 ```
+
+### 打安装包
+
+```powershell
+.\installer\build-installer.ps1              # 先发布，再编译 setup
+.\installer\build-installer.ps1 -SkipPublish # 直接用已有 dist 编译
+```
+
+需要 Inno Setup 6（`winget install JRSoftware.InnoSetup`）。产物在 `dist\LightCut-1.0.0-Setup.exe`。
 
 也可以直接把工程文件当参数传进去：
 
@@ -125,10 +148,12 @@ LightCut/
 │  ├─ Core/            # 模型、工程 IO、FFmpeg 定位、探测、滤镜图、渲染、缩略图、崩溃日志
 │  ├─ UI/              # 主题、时间线、预览、素材库、属性面板、主窗体、自定义滚动条
 │  ├─ UI/Dialogs/      # 工程设置、FFmpeg 安装、导出、进度
+│  ├─ Assets/          # 应用图标
 │  ├─ Cli/             # 命令行入口与自检
 │  ├─ Program.cs
 │  └─ LightCut.csproj
-├─ docs/screenshot.png
+├─ installer/          # Inno Setup 脚本、中文语言包、打包脚本
+├─ docs/               # 截图
 ├─ build.ps1           # 一键发布（可选 self-contained / 打包 zip）
 ├─ README.md
 ├─ ABOUT.md            # 仓库简介（可直接贴 GitHub About）

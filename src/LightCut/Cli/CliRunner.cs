@@ -47,6 +47,10 @@ public static class CliRunner
             switch (command)
             {
                 case "--version":
+                    Console.WriteLine("LightCut " + typeof(CliRunner).Assembly.GetName().Version);
+                    Console.WriteLine("FFmpeg: " + (FFmpegLocator.Instance.FFmpegPath ?? "(未找到)"));
+                    return 0;
+
                 case "-h":
                 case "--help":
                     PrintUsage();

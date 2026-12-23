@@ -26,6 +26,7 @@ public sealed class InspectorPanel : UserControl
     private readonly Button _projectButton;
 
     private Clip? _clip;
+    private Project? _project;
     private bool _sync;
 
     public InspectorPanel()
@@ -46,7 +47,7 @@ public sealed class InspectorPanel : UserControl
 
         _volumeLabel = Section("音量");
         _volume = new ScrubBar { BackColor = Theme.Panel, Maximum = 100, Value = 100, Height = 18 };
-        _volume.MouseDown += (_, _) => BeginEdit?.Invoke(this, EventArgs.Empty);
+        _volume.AccessibleName = "片段音量";
 
         _fadeLabel = Section("淡入 / 淡出（秒）");
         _fadeIn = MakeNumber(0m, 10m, 0m, 0.1m, 1);
@@ -72,8 +73,7 @@ public sealed class InspectorPanel : UserControl
         _speed.ValueChanged += (_, _) =>
         {
             if (_sync || _clip == null) return;
-            _clip.Speed = (double)_speed.Value;
-            RaiseChanged();
+            ChangeTiming(_clip.TimelineStart, (double)_speed.Value);
         };
         _speedFast.Click += (_, _) => SetSpeed(2);
         _speedNormal.Click += (_, _) => SetSpeed(1);
@@ -82,8 +82,7 @@ public sealed class InspectorPanel : UserControl
         _volume.ValuePreview += (_, v) =>
         {
             if (_sync || _clip == null) return;
-            _clip.Volume = v / 100.0;
-            RaiseChanged();
+            _volumeLabel.Text = $"音量  {v:0}%";
         };
         _volume.ValueChanged += (_, v) =>
         {
@@ -107,8 +106,7 @@ public sealed class InspectorPanel : UserControl
         _start.ValueChanged += (_, _) =>
         {
             if (_sync || _clip == null) return;
-            _clip.TimelineStart = Math.Max(0, (double)_start.Value);
-            RaiseChanged();
+            ChangeTiming((double)_start.Value, _clip.Speed);
         };
         _enabled.CheckedChanged += (_, _) =>
         {
@@ -120,7 +118,7 @@ public sealed class InspectorPanel : UserControl
         SetClip(null);
     }
 
-    public event EventHandler? BeginEdit;
+    public event EventHandler<string>? StatusMessage;
     public event EventHandler? Changed;
     public event EventHandler? ProjectSettingsRequested;
 
@@ -159,12 +157,22 @@ public sealed class InspectorPanel : UserControl
 
     private void SetSpeed(double speed)
     {
-        if (_clip == null) return;
-        BeginEdit?.Invoke(this, EventArgs.Empty);
-        _sync = true;
-        _speed.Value = (decimal)speed;
-        _sync = false;
+        if (_clip != null) _speed.Value = (decimal)speed;
+    }
+
+    private void ChangeTiming(double start, double speed)
+    {
+        if (_clip == null || _project?.Locate(_clip.Id) is not { } found) return;
+        var end = start + Math.Max(0.04, _clip.SourceLength / speed);
+        if (found.Track.Overlapping(start, end, _clip.Id).Any())
+        {
+            SetClip(_clip);
+            StatusMessage?.Invoke(this, "调整后会与同轨片段重叠，请先移开相邻片段或换轨");
+            return;
+        }
+        _clip.TimelineStart = start;
         _clip.Speed = speed;
+        found.Track.SortClips();
         RaiseChanged();
     }
 
@@ -206,6 +214,7 @@ public sealed class InspectorPanel : UserControl
 
     public void SetProject(Project? project)
     {
+        _project = project;
         _projectInfo.Text = project == null
             ? ""
             : $"{project.Width}×{project.Height}  {project.Fps:0.##}fps\n{project.Tracks.Count(t => t.Kind == TrackKind.Video)} 视频轨 / {project.Tracks.Count(t => t.Kind == TrackKind.Audio)} 音频轨\n总时长 {Theme.ShortTime(project.Duration)}";
@@ -214,6 +223,7 @@ public sealed class InspectorPanel : UserControl
     private void RefreshMeta()
     {
         if (_clip == null) return;
+        _volumeLabel.Text = $"音量  {_clip.Volume * 100:0}%";
         _meta.Text = $"{_clip.Duration:0.00}s  ·  源 {_clip.SourceLength:0.00}s";
         _name.Text = _clip.Label;
         if (!_sync) _start.Value = (decimal)Math.Clamp(_clip.TimelineStart, 0, 36000);
@@ -229,20 +239,20 @@ public sealed class InspectorPanel : UserControl
     {
         const int pad = 16;
         var w = Width - pad * 2;
-        var y = 12;
+        var y = 9;
 
         _title.Location = new Point(pad, y);
-        y += 30;
+        y += 26;
         _name.Bounds = new Rectangle(pad, y, w, 20);
         y += 20;
         _meta.Bounds = new Rectangle(pad, y, w, 16);
-        y += 24;
+        y += 20;
 
         _hint.Bounds = new Rectangle(pad, y + 4, w, 48);
         _projectInfo.Bounds = new Rectangle(pad, y + 52, w, 60);
         _projectButton.Location = new Point(pad, y + 120);
 
-        y += 8;
+        y += 6;
         _speedLabel.Location = new Point(pad, y);
         _speed.Location = new Point(Width - pad - 82, y - 3);
         y += 26;
@@ -265,9 +275,7 @@ public sealed class InspectorPanel : UserControl
         _startLabel.Location = new Point(pad, y);
         y += 20;
         _start.Location = new Point(pad, y);
-        y += 34;
-
-        _enabled.Location = new Point(pad, y);
+        _enabled.Location = new Point(pad + 100, y + 1);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -277,6 +285,6 @@ public sealed class InspectorPanel : UserControl
         using (var pen = new Pen(Theme.BorderSoft))
             g.DrawLine(pen, 0, 0, 0, Height);
         using (var brush = new SolidBrush(Theme.BorderSoft))
-            g.FillRectangle(brush, 12, 46, Width - 24, 1);
+            g.FillRectangle(brush, 12, 33, Width - 24, 1);
     }
 }

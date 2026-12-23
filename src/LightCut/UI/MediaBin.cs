@@ -23,6 +23,7 @@ public sealed class MediaBin : Control
     private Point _mouseDown;
     private bool _dragging;
     private int _hover = -1;
+    private int _batch;
 
     public MediaBin()
     {
@@ -30,10 +31,18 @@ public sealed class MediaBin : Control
         BackColor = Theme.Panel;
         AllowDrop = true;
         TabStop = true;
-        ThumbnailService.ThumbnailReady += () =>
-        {
-            if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(Invalidate));
-        };
+        ThumbnailService.ThumbnailReady += OnThumbnailReady;
+    }
+
+    private void OnThumbnailReady()
+    {
+        if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(Invalidate));
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) ThumbnailService.ThumbnailReady -= OnThumbnailReady;
+        base.Dispose(disposing);
     }
 
     public event EventHandler<Item>? ItemActivated;
@@ -42,35 +51,36 @@ public sealed class MediaBin : Control
 
     public IReadOnlyList<Item> Items => _items;
 
-    public void AddFiles(IEnumerable<string> paths)
+    public async Task AddFilesAsync(IEnumerable<string> paths, bool restoring = false)
     {
+        var batch = _batch;
+        var files = paths.Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         var added = 0;
-        foreach (var path in paths)
+        var failed = 0;
+        for (var index = 0; index < files.Length; index++)
         {
-            if (!File.Exists(path)) continue;
+            var path = files[index];
             if (_items.Any(i => string.Equals(i.Path, path, StringComparison.OrdinalIgnoreCase))) continue;
-
-            var info = MediaProbe.Probe(path);
-            if (info == null || (!info.HasVideo && !info.HasAudio)) continue;
-
+            if (!restoring) StatusMessage?.Invoke(this, $"正在导入 {index + 1}/{files.Length}  ·  {Path.GetFileName(path)}");
+            var info = await MediaProbe.ProbeAsync(path);
+            if (IsDisposed || batch != _batch) return;
+            if (info == null || (!info.HasVideo && !info.HasAudio)) { failed++; continue; }
+            if (_items.Any(i => string.Equals(i.Path, path, StringComparison.OrdinalIgnoreCase))) continue;
             _items.Add(new Item { Path = path, Info = info });
-            added++;
-        }
-        if (added > 0)
-        {
-            ItemsChanged?.Invoke(this, EventArgs.Empty);
-            StatusMessage?.Invoke(this, $"已导入 {added} 个素材");
             if (_selected < 0) _selected = 0;
+            added++;
             Invalidate();
+            ItemsChanged?.Invoke(this, EventArgs.Empty);
         }
-        else
-        {
-            StatusMessage?.Invoke(this, "没有可导入的媒体文件");
-        }
+        if (failed > 0)
+            StatusMessage?.Invoke(this, $"已载入 {added} 个素材，{failed} 个无法读取，请检查文件路径与 FFmpeg 设置");
+        else if (!restoring)
+            StatusMessage?.Invoke(this, added == 0 ? "素材已在库中" : $"已导入 {added} 个素材，双击即可加入时间线");
     }
 
     public void Clear()
     {
+        _batch++;
         _items.Clear();
         _selected = -1;
         _scroll = 0;
@@ -151,7 +161,7 @@ public sealed class MediaBin : Control
         {
             using var brush = new SolidBrush(Theme.TextFaint);
             var mark = isVideo ? "🎞" : "♪";
-            var font = isVideo ? new Font("Segoe UI Emoji", 14f) : Theme.Title;
+            var font = isVideo ? Theme.FilmIcon : Theme.Title;
             var size = g.MeasureString(mark, font);
             g.DrawString(mark, font, brush, thumbRect.X + (thumbRect.Width - size.Width) / 2, thumbRect.Y + (thumbRect.Height - size.Height) / 2);
         }
@@ -163,12 +173,13 @@ public sealed class MediaBin : Control
         }
 
         var textX = 104;
+        using var format = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
         using (var brush = new SolidBrush(Theme.Text))
-            g.DrawString(item.Name, Theme.Ui, brush, new RectangleF(textX, row.Y + 8, Width - textX - 10, 18), new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap });
+            g.DrawString(item.Name, Theme.Ui, brush, new RectangleF(textX, row.Y + 8, Width - textX - 10, 18), format);
         using (var brush = new SolidBrush(Theme.TextFaint))
-            g.DrawString(item.Meta, Theme.MonoSmall, brush, new RectangleF(textX, row.Y + 28, Width - textX - 10, 16), new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap });
+            g.DrawString(item.Meta, Theme.MonoSmall, brush, new RectangleF(textX, row.Y + 28, Width - textX - 10, 16), format);
 
-        var tag = item.Info?.HasVideo == true ? "视频" : "音频";
+        var tag = (isVideo ? "视频" : "音频") + "  ·  " + Theme.Timecode(item.Info?.Duration ?? 0);
         using (var brush = new SolidBrush(Theme.TextDim))
             g.DrawString(tag, Theme.UiSmall, brush, textX, row.Y + 42);
 
@@ -239,12 +250,22 @@ public sealed class MediaBin : Control
         Invalidate();
     }
 
+    protected override bool IsInputKey(Keys keyData) =>
+        keyData is Keys.Enter or Keys.Delete || base.IsInputKey(keyData);
+
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
+        if (e.KeyCode == Keys.Enter && SelectedItem != null)
+        {
+            ItemActivated?.Invoke(this, SelectedItem);
+            e.Handled = true;
+        }
         if (e.KeyCode == Keys.Delete && _selected >= 0 && _selected < _items.Count)
         {
             _items.RemoveAt(_selected);
+            _scroll = Math.Min(_scroll, Math.Max(0, _items.Count * RowHeight - Height + HeaderHeight));
+            StatusMessage?.Invoke(this, "已从素材库移除，源文件和时间线片段已保留");
             if (_selected >= _items.Count) _selected = _items.Count - 1;
             ItemsChanged?.Invoke(this, EventArgs.Empty);
             Invalidate();
@@ -261,7 +282,7 @@ public sealed class MediaBin : Control
     {
         base.OnDragDrop(drgevent);
         if (drgevent.Data?.GetData(DataFormats.FileDrop) is string[] files)
-            AddFiles(files);
+            _ = AddFilesAsync(files);
     }
 }
 

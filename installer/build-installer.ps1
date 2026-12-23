@@ -37,10 +37,13 @@ if (-not $iscc) {
 
 $script = Join-Path $here "LightCut.iss"
 Write-Host "==> 编译安装包（$iscc）" -ForegroundColor Cyan
-& $iscc $script
+$csproj = Join-Path $root "src\LightCut\LightCut.csproj"
+$version = ([xml](Get-Content -LiteralPath $csproj -Raw)).Project.PropertyGroup.Version
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "无效的版本号：$version" }
+& $iscc "/DMyAppVersion=$version" $script
 if ($LASTEXITCODE -ne 0) { throw "ISCC 编译失败（exit $LASTEXITCODE）" }
 
-$setup = Join-Path $root "dist\LightCut-1.0.0-Setup.exe"
+$setup = Join-Path $root "dist\LightCut-$version-Setup.exe"
 if (-not (Test-Path $setup)) { throw "没有生成安装包：$setup" }
 $sizeMb = [math]::Round((Get-Item $setup).Length / 1MB, 2)
 Write-Host "==> 完成：$setup（$sizeMb MB）" -ForegroundColor Green

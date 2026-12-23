@@ -95,6 +95,9 @@ public sealed class ProjectSettingsDialog : Form
         _width = MakeNumber(project.Width, 64, 7680);
         _height = MakeNumber(project.Height, 64, 4320);
         _fps = MakeNumber((decimal)project.Fps, 1, 120);
+        _fps.DecimalPlaces = 3;
+        _width.ValueChanged += (_, _) => { if (!_applying) _preset.SelectedIndex = 4; };
+        _height.ValueChanged += (_, _) => { if (!_applying) _preset.SelectedIndex = 4; };
 
         var lblSize = MakeLabel("分辨率", 24, 118);
         _width.Location = new Point(24, 142);
@@ -127,6 +130,8 @@ public sealed class ProjectSettingsDialog : Form
 
         Controls.AddRange(new Control[] { title, _preset, lblSize, _width, x, _height, lblFps, _fps, lblColor, _colorButton, _colorHint, ok, cancel });
 
+        AcceptButton = ok;
+        CancelButton = cancel;
         SelectPreset(project.Width, project.Height);
     }
 
@@ -229,7 +234,7 @@ public sealed class FfmpegSetupDialog : Form
         };
         var desc = new Label
         {
-            Text = "LightCut 自身只有 2MB，全部解码/编码交给 FFmpeg。\n下载一次即可，之后完全离线运行。",
+            Text = "LightCut 使用 FFmpeg 读取和导出本地素材。\n可选择现有的 ffmpeg.exe，或下载后离线使用。",
             Font = Theme.UiSmall,
             ForeColor = Theme.TextDim,
             AutoSize = true,
@@ -259,7 +264,7 @@ public sealed class FfmpegSetupDialog : Form
             Width = 530
         };
 
-        _download = Theme.CreateButton("自动下载（约 60MB）", true, 190);
+        _download = Theme.CreateButton("自动下载 FFmpeg", true, 190);
         _download.Location = new Point(24, 160);
         _download.Click += (_, _) => StartDownload();
 
@@ -294,17 +299,13 @@ public sealed class FfmpegSetupDialog : Form
         _status.Text = ok ? "已就绪：可以直接导出与生成预览" : "未检测到 FFmpeg";
         _status.ForeColor = ok ? Color.FromArgb(120, 210, 160) : Theme.Danger;
         _path.Text = locator.FFmpegPath ?? "(未找到)";
-        _download.Text = ok ? "重新下载" : "自动下载（约 60MB）";
+        _download.Text = ok ? "重新下载" : "自动下载 FFmpeg";
     }
 
     private void Browse()
     {
         using var dialog = new OpenFileDialog { Filter = "ffmpeg.exe|ffmpeg.exe", Title = "选择 ffmpeg.exe" };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        if (!File.Exists(Path.ChangeExtension(dialog.FileName, null) + ".exe"))
-        {
-            // 只检查同目录有没有 ffprobe
-        }
         var probe = Path.Combine(Path.GetDirectoryName(dialog.FileName) ?? "", "ffprobe.exe");
         if (!File.Exists(probe))
         {
@@ -327,6 +328,7 @@ public sealed class FfmpegSetupDialog : Form
 
         var progress = new Progress<DownloadProgress>(p =>
         {
+            if (IsDisposed || _cts == null || _cts.IsCancellationRequested) return;
             if (p.TotalBytes > 0) _progress.Value = p.Fraction;
             _detail.Text = $"{p.MegaBytesReceived:0.0} MB" + (p.TotalBytes > 0 ? $" / {p.TotalBytes / 1024.0 / 1024.0:0.0} MB" : "");
         });
@@ -334,13 +336,16 @@ public sealed class FfmpegSetupDialog : Form
         try
         {
             await FFmpegLocator.Instance.DownloadAsync(progress, _cts.Token);
+            if (IsDisposed || _cts.IsCancellationRequested) return;
             _progress.Value = 1;
             _detail.Text = "安装完成";
             RefreshStatus();
             MessageBox.Show(this, "FFmpeg 已安装完成，可以开始剪辑了。", "LightCut", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
         catch (Exception ex)
         {
+            if (IsDisposed) return;
             _detail.Text = "下载失败";
             MessageBox.Show(this, "下载失败：\n" + ex.Message + "\n\n也可以手动下载 FFmpeg，然后用『手动指定』指向 ffmpeg.exe。", "LightCut",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -349,8 +354,7 @@ public sealed class FfmpegSetupDialog : Form
         {
             _cts?.Dispose();
             _cts = null;
-            _download.Enabled = true;
-            _browse.Enabled = true;
+            if (!IsDisposed) _download.Enabled = _browse.Enabled = true;
         }
     }
 
@@ -379,6 +383,9 @@ public sealed class ExportDialog : Form
     private CancellationTokenSource? _cts;
     private bool _running;
     private string? _lastOutput;
+    private bool _closeWhenDone;
+    private readonly Button _reveal = Theme.CreateButton("打开所在文件夹", false, 132);
+    private readonly Label _summary = Theme.CreateLabel("", Theme.TextDim);
 
     public ExportDialog(Project project, string? projectPath)
     {
@@ -479,17 +486,27 @@ public sealed class ExportDialog : Form
             _progress, _status, _log, _start, _close
         });
 
-        var hint = new Label
+        _reveal.Location = new Point(24, _start.Top);
+        _reveal.Visible = false;
+        _reveal.Click += (_, _) => RevealOutput();
+        _summary.Location = new Point(148, 149);
+        Controls.AddRange([_reveal, _summary]);
+        foreach (var (text, combo) in new[] { ("分辨率", _sizeCombo), ("帧率", _fpsCombo), ("画质", _qualityCombo) })
         {
-            Text = "分辨率     帧率            画质",
-            Font = Theme.UiSmall,
-            ForeColor = Theme.TextFaint,
-            AutoSize = true,
-            BackColor = Color.Transparent,
-            Location = new Point(24, 88)
-        };
-        Controls.Add(hint);
-        hint.BringToFront();
+            var label = Theme.CreateLabel(text, Theme.TextDim, Theme.UiSmall);
+            label.Location = new Point(combo.Left, 87);
+            Controls.Add(label);
+            combo.SelectedIndexChanged += (_, _) => UpdateSummary();
+        }
+        _audioCheck.CheckedChanged += (_, _) => UpdateSummary();
+        _outputPath.TextChanged += (_, _) => _reveal.Visible = false;
+        UpdateSummary();
+    }
+
+    private void UpdateSummary()
+    {
+        var (width, height, fps, _) = ResolveSettings();
+        _summary.Text = $"{width} × {height}   ·   {fps:0.###} fps   ·   {Theme.Timecode(_project.Duration)}   ·   MP4 / H.264";
     }
 
     private static ComboBox MakeCombo(string[] items, int x, int y, int width)
@@ -516,7 +533,11 @@ public sealed class ExportDialog : Form
         if (string.IsNullOrEmpty(dir))
             dir = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos);
         if (string.IsNullOrEmpty(dir)) dir = Path.GetTempPath();
-        return Path.Combine(dir, name + ".mp4");
+        foreach (var c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
+        var path = Path.Combine(dir, name + ".mp4");
+        for (var i = 1; File.Exists(path); i++)
+            path = Path.Combine(dir, $"{name} ({i}).mp4");
+        return path;
     }
 
     private void BrowseOutput()
@@ -525,7 +546,8 @@ public sealed class ExportDialog : Form
         {
             Filter = "MP4 视频 (*.mp4)|*.mp4",
             FileName = Path.GetFileName(_outputPath.Text),
-            InitialDirectory = Path.GetDirectoryName(_outputPath.Text)
+            InitialDirectory = Path.GetDirectoryName(_outputPath.Text),
+            OverwritePrompt = false
         };
         if (dialog.ShowDialog(this) == DialogResult.OK) _outputPath.Text = dialog.FileName;
     }
@@ -538,11 +560,13 @@ public sealed class ExportDialog : Form
 
         if (_sizeCombo.SelectedIndex > 0)
         {
-            var targetHeight = _sizeCombo.SelectedIndex switch { 1 => 1080, 2 => 720, _ => 480 };
-            height = targetHeight;
-            width = (int)Math.Round(baseW * (height / (double)baseH));
-            if (width % 2 != 0) width++;
+            var shortSide = _sizeCombo.SelectedIndex switch { 1 => 1080, 2 => 720, _ => 480 };
+            var scale = shortSide / (double)Math.Min(baseW, baseH);
+            width = (int)Math.Round(baseW * scale);
+            height = (int)Math.Round(baseH * scale);
         }
+        width += width % 2;
+        height += height % 2;
 
         var fps = _fpsCombo.SelectedIndex switch
         {
@@ -576,6 +600,21 @@ public sealed class ExportDialog : Form
             return;
         }
 
+        try
+        {
+            output = Path.GetFullPath(output);
+            if (_project.UsesSource(output)) throw new IOException("不能覆盖源素材，请另选文件名。");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, ex.Message, "请检查输出路径", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        _outputPath.Text = output;
+        var overwrite = File.Exists(output);
+        if (overwrite && MessageBox.Show(this, $"文件已存在，确定要替换吗？\n\n{output}", "确认覆盖",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+
         var (width, height, fps, crf) = ResolveSettings();
         var clone = _project.Clone();
         clone.Width = width;
@@ -584,29 +623,39 @@ public sealed class ExportDialog : Form
 
         _running = true;
         _cts = new CancellationTokenSource();
-        _start.Enabled = false;
-        _close.Text = "取消";
+        _start.Enabled = _browse.Enabled = _outputPath.Enabled = _sizeCombo.Enabled =
+            _fpsCombo.Enabled = _qualityCombo.Enabled = _audioCheck.Enabled = false;
+        _reveal.Visible = false;
+        _status.ForeColor = Theme.TextDim;
+        _close.Text = "取消导出";
         _progress.Value = 0;
         _status.Text = "准备渲染…";
         _log.Visible = false;
 
+        var job = _cts;
+        var speed = 0d;
         var progress = new Progress<RenderProgressInfo>(p =>
         {
+            if (_cts != job || job.IsCancellationRequested || !_running) return;
             if (p.Fraction >= 0) _progress.Value = p.Fraction;
-            if (p.Fraction >= 0) _status.Text = $"渲染中 {p.Fraction * 100:0.0}%";
-            else if (p.Speed > 0) _status.Text = $"渲染中 · {p.Speed:0.0}× 速度";
+            if (p.Speed > 0) speed = p.Speed;
+            _status.Text = $"渲染中  {_progress.Value:P1}";
+            if (speed > 0) _status.Text += $"   ·   {speed:0.0}×   ·   预计剩余 {Theme.ShortTime(clone.Duration * (1 - _progress.Value) / speed)}";
         });
 
         var result = await RenderEngine.RenderAsync(clone, new RenderOptions
         {
-            OutputPath = output,
-            Preset = "veryfast",
-            Crf = crf,
-            IncludeAudio = _audioCheck.Checked
-        }, progress, _cts.Token);
+            OutputPath = output, Overwrite = overwrite, Preset = "veryfast",
+            Crf = crf, IncludeAudio = _audioCheck.Checked
+        }, progress, job.Token);
 
         _running = false;
-        _start.Enabled = true;
+        _cts = null;
+        job.Dispose();
+        if (IsDisposed) return;
+        if (_closeWhenDone) { Close(); return; }
+        _start.Enabled = _browse.Enabled = _outputPath.Enabled = _sizeCombo.Enabled =
+            _fpsCombo.Enabled = _qualityCombo.Enabled = _audioCheck.Enabled = true;
         _close.Text = "关闭";
 
         if (result.Success)
@@ -616,9 +665,12 @@ public sealed class ExportDialog : Form
             _status.Text = $"完成：{Path.GetFileName(result.OutputPath)} · 耗时 {result.Elapsed.TotalSeconds:0.#} 秒";
             _status.ForeColor = Color.FromArgb(120, 210, 160);
             _start.Text = "再导一次";
-            var open = MessageBox.Show(this, "导出完成。\n\n要打开所在文件夹吗？", "LightCut",
-                MessageBoxButtons.YesNo, MessageBoxIcon.Information);
-            if (open == DialogResult.Yes) RevealOutput();
+            _reveal.Visible = true;
+        }
+        else if (result.Cancelled)
+        {
+            _status.Text = "已取消，未更改目标文件";
+            _progress.Value = 0;
         }
         else
         {
@@ -627,9 +679,6 @@ public sealed class ExportDialog : Form
             _log.Text = result.Message + Environment.NewLine + Environment.NewLine + result.Log;
             _log.Visible = true;
         }
-
-        _cts?.Dispose();
-        _cts = null;
     }
 
     private void RevealOutput()
@@ -655,6 +704,8 @@ public sealed class ExportDialog : Form
                 e.Cancel = true;
                 return;
             }
+            e.Cancel = true;
+            _closeWhenDone = true;
             _cts?.Cancel();
         }
         base.OnFormClosing(e);

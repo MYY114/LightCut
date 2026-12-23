@@ -45,7 +45,7 @@ public static class MediaProbe
 
     public static Task<MediaInfo?> ProbeAsync(string path) => Task.Run(() => Probe(path));
 
-    public static MediaInfo? Probe(string path, bool useCache = true)
+    public static MediaInfo? Probe(string path, bool useCache = true, CancellationToken token = default)
     {
         try
         {
@@ -81,13 +81,11 @@ public static class MediaProbe
 
             using var process = Process.Start(psi);
             if (process == null) return null;
-            var stdout = process.StandardOutput.ReadToEnd();
-            var stderr = process.StandardError.ReadToEnd();
-            if (!process.WaitForExit(20000))
-            {
-                try { process.Kill(true); } catch { }
-                return null;
-            }
+            var output = process.StandardOutput.ReadToEndAsync();
+            var errors = process.StandardError.BaseStream.CopyToAsync(Stream.Null);
+            if (!WaitForProcess(process, 20000, token)) return null;
+            var stdout = output.GetAwaiter().GetResult();
+            errors.GetAwaiter().GetResult();
             if (process.ExitCode != 0 || string.IsNullOrWhiteSpace(stdout)) return null;
 
             var info = Parse(full, stdout);
@@ -97,9 +95,28 @@ public static class MediaProbe
             Cache[full] = new CacheEntry(fileInfo.Length, fileInfo.LastWriteTimeUtc, info);
             return info;
         }
+        catch (OperationCanceledException) { throw; }
         catch
         {
             return null;
+        }
+    }
+
+    // 调用前必须同时排空 stdout 和 stderr，避免任一管道塞满后阻塞。
+    internal static bool WaitForProcess(Process process, int timeoutMs, CancellationToken token = default)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(timeoutMs);
+        try
+        {
+            process.WaitForExitAsync(timeout.Token).GetAwaiter().GetResult();
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            try { process.Kill(true); process.WaitForExit(2000); } catch (InvalidOperationException) { }
+            token.ThrowIfCancellationRequested();
+            return false;
         }
     }
 
@@ -145,6 +162,7 @@ public static class MediaProbe
             }
         }
 
+        if (!double.IsFinite(info.Duration) || info.Duration > int.MaxValue) return null;
         if (info.Duration <= 0 && info.HasVideo)
         {
             // 无时长信息时退化为 0.1，避免除零

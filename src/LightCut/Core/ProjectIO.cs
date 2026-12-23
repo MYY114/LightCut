@@ -29,9 +29,20 @@ public static class ProjectIO
 
     public static void Save(Project project, string path)
     {
-        var dir = Path.GetDirectoryName(Path.GetFullPath(path));
-        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        File.WriteAllText(path, Serialize(project), System.Text.Encoding.UTF8);
+        var target = Path.GetFullPath(path);
+        if (project.UsesSource(target)) throw new IOException("不能用工程文件覆盖源素材，请另选文件名。");
+        var dir = Path.GetDirectoryName(target)!;
+        Directory.CreateDirectory(dir);
+        var temp = Path.Combine(dir, $".lightcut-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllText(temp, Serialize(project), System.Text.Encoding.UTF8);
+            File.Move(temp, target, overwrite: true);
+        }
+        finally
+        {
+            try { File.Delete(temp); } catch (IOException) { }
+        }
     }
 
     public static Project Load(string path) => Deserialize(File.ReadAllText(path, System.Text.Encoding.UTF8));
@@ -39,6 +50,13 @@ public static class ProjectIO
     /// <summary>修复外部编辑或旧版本带来的非法数据。</summary>
     public static void Normalize(Project project)
     {
+        if (project.Tracks == null || project.Tracks.Any(t => t == null || t.Clips == null || t.Clips.Any(c => c == null)))
+            throw new InvalidDataException("工程中的轨道或片段列表不完整。");
+        if (!double.IsFinite(project.Fps)) project.Fps = 30;
+        var ids = new HashSet<string>();
+        string UniqueId(string id) => !string.IsNullOrWhiteSpace(id) && ids.Add(id) ? id : Guid.NewGuid().ToString("N");
+        var color = project.BackgroundColor?.Trim().TrimStart('#');
+        project.BackgroundColor = color?.Length == 6 && color.All(Uri.IsHexDigit) ? "#" + color : "#000000";
         project.Width = Math.Clamp(project.Width, 64, 7680);
         project.Height = Math.Clamp(project.Height, 64, 4320);
         if (project.Fps is < 1 or > 120) project.Fps = 30;
@@ -48,12 +66,21 @@ public static class ProjectIO
         {
             if (string.IsNullOrWhiteSpace(track.Name))
                 track.Name = track.Kind == TrackKind.Video ? "视频轨" : "音频轨";
-            track.Volume = Math.Clamp(track.Volume, 0, 2);
+            track.Id = UniqueId(track.Id);
+            track.Volume = double.IsFinite(track.Volume) ? Math.Clamp(track.Volume, 0, 2) : 1;
 
             foreach (var clip in track.Clips)
             {
+                clip.Id = UniqueId(clip.Id);
+                clip.SourcePath ??= "";
+                if (!double.IsFinite(clip.SourceDuration) || !double.IsFinite(clip.InPoint) ||
+                    !double.IsFinite(clip.OutPoint) || !double.IsFinite(clip.Speed) ||
+                    !double.IsFinite(clip.TimelineStart) || !double.IsFinite(clip.Volume) ||
+                    !double.IsFinite(clip.FadeIn) || !double.IsFinite(clip.FadeOut) ||
+                    clip.TimelineStart > int.MaxValue || clip.SourceDuration > int.MaxValue || clip.OutPoint > int.MaxValue)
+                    throw new InvalidDataException($"片段「{clip.Label}」的时间或属性数值无效。");
                 if (clip.SourceDuration <= 0) clip.SourceDuration = Math.Max(clip.OutPoint, 0.1);
-                clip.InPoint = Math.Max(0, clip.InPoint);
+                clip.InPoint = Math.Clamp(clip.InPoint, 0, Math.Max(0, clip.SourceDuration - 0.04));
                 clip.OutPoint = Math.Min(clip.SourceDuration, Math.Max(clip.InPoint + 0.04, clip.OutPoint));
                 clip.Speed = Math.Clamp(clip.Speed, 0.25, 4.0);
                 clip.TimelineStart = Math.Max(0, clip.TimelineStart);

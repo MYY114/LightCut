@@ -40,9 +40,7 @@ public sealed class ScrubBar : Control
         }
     }
 
-    /// <summary>拖动过程中不触发 ValueChanged，只触发 ValuePreview。</summary>
-    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
-    public bool CommitOnDrag { get; set; }
+    public bool IsDragging => _dragging;
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -99,10 +97,21 @@ public sealed class ScrubBar : Control
     {
         if (_dragging)
         {
-            _dragging = false;
-            Invalidate();
-            ValueChanged?.Invoke(this, _value);
+            Commit();
         }
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture && _dragging) Commit();
+    }
+
+    private void Commit()
+    {
+        _dragging = false;
+        Invalidate();
+        ValueChanged?.Invoke(this, _value);
     }
 
     protected override void OnMouseLeave(EventArgs e)

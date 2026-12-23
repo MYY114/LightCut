@@ -1,12 +1,14 @@
 ﻿; LightCut 轻剪 —— Inno Setup 安装包脚本
-; 编译：installer\build-installer.ps1  或  ISCC.exe installer\LightCut.iss
+; 编译：installer\build-installer.ps1
 
 #define MyAppName "LightCut 轻剪"
-#define MyAppVersion "1.0.0"
+#ifndef MyAppVersion
+  #error Use installer/build-installer.ps1 to pass the project version
+#endif
 #define MyAppPublisher "LightCut"
 #define MyAppURL "https://github.com/MYY114/LightCut"
 #define MyAppExeName "LightCut.exe"
-#define BuildDir "..\dist\LightCut-1.0.0-win-x64"
+#define BuildDir "..\dist\LightCut-" + MyAppVersion + "-win-x64"
 
 [Setup]
 AppId={{9C3F6B2A-5D84-4E71-A6B0-3F1C8D2E4A57}
@@ -61,11 +63,6 @@ var
 begin
   Result := False;
   if FindFirst(ExpandConstant('{commonpf}\dotnet\shared\Microsoft.WindowsDesktop.App\9.*'), FindRec) then
-  begin
-    Result := True;
-    FindClose(FindRec);
-  end;
-  if (not Result) and FindFirst(ExpandConstant('{commonpf32}\dotnet\shared\Microsoft.WindowsDesktop.App\9.*'), FindRec) then
   begin
     Result := True;
     FindClose(FindRec);

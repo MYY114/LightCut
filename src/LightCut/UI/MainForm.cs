@@ -12,8 +12,11 @@ public sealed class MainForm : Form
     private readonly UndoStack _undo = new();
     private string? _projectPath;
     private bool _dirty;
-    private bool _previewBusy;
-    private string? _previewFile;
+    private string _lastState = "";
+    private string _savedState = "";
+    private readonly Button _btnUndo = Small("撤销", 56);
+    private readonly Button _btnRedo = Small("重做", 56);
+    private readonly ToolTip _tips = new();
     private CancellationTokenSource? _previewCts;
 
     private readonly Panel _topBar = new() { BackColor = Theme.Panel };
@@ -56,7 +59,7 @@ public sealed class MainForm : Form
         BackColor = Theme.Bg;
         Width = 1420;
         Height = 880;
-        MinimumSize = new Size(1150, 700);
+        MinimumSize = new Size(1024, 660);
         StartPosition = FormStartPosition.CenterScreen;
         DoubleBuffered = true;
         KeyPreview = true;
@@ -68,7 +71,7 @@ public sealed class MainForm : Form
         {
             _topBar, _mediaBin, _preview, _inspector, _timelineBar, _timeline, _statusBar
         });
-        _topBar.Controls.AddRange(new Control[] { _btnNew, _btnOpen, _btnSave, _btnImport, _titleLabel, _btnExport, _btnSettings });
+        _topBar.Controls.AddRange(new Control[] { _btnNew, _btnOpen, _btnSave, _btnImport, _btnUndo, _btnRedo, _titleLabel, _btnExport, _btnSettings });
         _timelineBar.Controls.AddRange(new Control[]
         {
             _btnAddVideo, _btnAddAudio, _btnTidy, _btnSplit, _btnDelete, _btnDuplicate,
@@ -81,7 +84,21 @@ public sealed class MainForm : Form
         RefreshFfmpegStatus();
         UpdateTitle();
 
-        if (!string.IsNullOrWhiteSpace(initialProject)) LoadProjectFile(initialProject);
+        _titleLabel.AutoEllipsis = _statusLabel.AutoEllipsis = true;
+        _titleLabel.UseMnemonic = _statusLabel.UseMnemonic = false;
+        _tips.SetToolTip(_btnUndo, "撤销  Ctrl + Z");
+        _tips.SetToolTip(_btnRedo, "重做  Ctrl + Y");
+        _tips.SetToolTip(_btnSave, "保存  Ctrl + S     另存为  Ctrl + Shift + S");
+        _tips.SetToolTip(_btnDuplicate, "复制所选片段  Ctrl + D");
+        _tips.SetToolTip(_btnFit, "显示整条时间线");
+        _tips.SetToolTip(_chkSnap, "拖动时按住 Shift 可临时关闭吸附");
+        _tips.SetToolTip(_btnExport, "导出 MP4  Ctrl + E");
+        Shown += (_, _) =>
+        {
+            if (!string.IsNullOrWhiteSpace(initialProject)) LoadProjectFile(initialProject);
+            _timeline.ZoomToFit();
+        };
+        FormClosed += (_, _) => _tips.Dispose();
     }
 
     private static Button Small(string text, int width)
@@ -107,6 +124,8 @@ public sealed class MainForm : Form
 
     private void WireEvents()
     {
+        _btnUndo.Click += (_, _) => Undo();
+        _btnRedo.Click += (_, _) => Redo();
         _btnNew.Click += (_, _) => NewProject();
         _btnOpen.Click += (_, _) => OpenProject();
         _btnSave.Click += (_, _) => SaveProject(false);
@@ -116,40 +135,49 @@ public sealed class MainForm : Form
 
         _mediaBin.ItemActivated += (_, item) => AddFromBin(item);
         _mediaBin.StatusMessage += (_, text) => SetStatus(text);
-        _mediaBin.ItemsChanged += (_, _) => { };
-
+        _mediaBin.ItemsChanged += (_, _) => UpdateTransport();
         _timeline.SelectionChanged += (_, _) =>
         {
-            var clip = _timeline.SelectedClip;
-            var located = clip == null ? null : _project.Locate(clip.Id);
-            _inspector.SetClip(clip);
+            _inspector.SetClip(_timeline.SelectedClip);
             _inspector.SetProject(_project);
+            UpdateCommands();
         };
-        _timeline.PlayheadChanged += (_, _) => UpdateDurationLabel();
-        _timeline.BeginEdit += (_, _) => PushUndo();
+        _timeline.PlayheadChanged += (_, _) =>
+        {
+            _preview.Position = _timeline.PlayheadTime;
+            _ = _preview.ShowFrameAsync(_project);
+        };
+        _timeline.DragStarted += (_, _) => { _preview.Pause(); CancelPreview("已取消预览生成"); };
         _timeline.Changed += (_, _) => OnProjectEdited();
         _timeline.StatusMessage += (_, text) => SetStatus(text);
-        _timeline.ClipActivated += (_, clip) =>
-        {
-            if (_preview.HasMedia) _preview.Position = clip.TimelineStart;
-        };
+        _timeline.ClipActivated += (_, clip) => _timeline.PlayheadTime = clip.TimelineStart;
 
-        _inspector.BeginEdit += (_, _) => PushUndo();
-        _inspector.Changed += (_, _) =>
-        {
-            OnProjectEdited(rebindInspector: false);
-            _timeline.Invalidate();
-        };
+        _inspector.StatusMessage += (_, text) => SetStatus(text);
+        _inspector.Changed += (_, _) => OnProjectEdited(rebindInspector: false);
         _inspector.ProjectSettingsRequested += (_, _) => ShowProjectSettings();
 
-        _preview.RenderRequested += (_, _) => _ = GeneratePreviewAsync();
+        _preview.PositionChanged += (_, time) =>
+        {
+            _timeline.FollowPlayback(time);
+            if (!_preview.HasMedia) _ = _preview.ShowFrameAsync(_project);
+        };
+        _preview.AllowDrop = true;
+        _preview.DragEnter += (_, e) =>
+            e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
+        _preview.DragDrop += (_, e) =>
+        {
+            if (e.Data?.GetData(DataFormats.FileDrop) is string[] files) _ = _mediaBin.AddFilesAsync(files);
+        };
+        _preview.RenderRequested += (_, autoplay) => _ = GeneratePreviewAsync(autoplay);
+        _preview.ImportRequested += (_, _) => ImportMedia();
+        _preview.CancelRequested += (_, _) => CancelPreview("已取消预览生成");
 
         _btnAddVideo.Click += (_, _) => AddTrack(TrackKind.Video);
         _btnAddAudio.Click += (_, _) => AddTrack(TrackKind.Audio);
         _btnTidy.Click += (_, _) => TidyTracks();
-        _btnSplit.Click += (_, _) => { PushUndo(); if (!_timeline.SplitAtPlayhead()) UndoLastRecord(); };
-        _btnDelete.Click += (_, _) => { PushUndo(); if (!_timeline.DeleteSelected()) UndoLastRecord(); };
-        _btnDuplicate.Click += (_, _) => { PushUndo(); if (!_timeline.DuplicateSelected()) UndoLastRecord(); };
+        _btnSplit.Click += (_, _) => _timeline.SplitAtPlayhead();
+        _btnDelete.Click += (_, _) => _timeline.DeleteSelected();
+        _btnDuplicate.Click += (_, _) => _timeline.DuplicateSelected();
         _btnZoomOut.Click += (_, _) => _timeline.Zoom = _timeline.Zoom / 1.25;
         _btnZoomIn.Click += (_, _) => _timeline.Zoom = _timeline.Zoom * 1.25;
         _btnFit.Click += (_, _) => _timeline.ZoomToFit();
@@ -158,11 +186,17 @@ public sealed class MainForm : Form
     }
 
 
-    private void UndoLastRecord()
+    private void UpdateCommands()
     {
-        // 如果刚才的编辑没有产生实际变化，撤销栈顶的那条记录即可
-        _undo.Undo(ProjectIO.Serialize(_project));
+        _btnUndo.Enabled = _undo.CanUndo;
+        _btnRedo.Enabled = _undo.CanRedo;
+        _btnDelete.Enabled = _btnDuplicate.Enabled = _timeline.SelectedClip != null;
+        _btnSplit.Enabled = !_project.IsEmpty;
+        _btnExport.Enabled = !_project.IsEmpty && _previewCts == null;
     }
+
+    private void UpdateTransport() =>
+        _preview.SetTimeline(_project.Duration, _timeline.PlayheadTime, _mediaBin.Items.Count > 0);
 
     private void ShowSettingsMenu()
     {
@@ -173,6 +207,10 @@ public sealed class MainForm : Form
             ShowImageMargin = false,
             Renderer = new DarkMenuRenderer()
         };
+        menu.Closed += (_, _) => BeginInvoke(new Action(menu.Dispose));
+        var saveAs = new ToolStripMenuItem("工程另存为…     Ctrl + Shift + S");
+        saveAs.Click += (_, _) => SaveProject(true);
+        menu.Items.Add(saveAs);
         var projectItem = new ToolStripMenuItem("项目设置（分辨率 / 帧率）");
         projectItem.Click += (_, _) => ShowProjectSettings();
         var ffmpegItem = new ToolStripMenuItem("FFmpeg 设置");
@@ -187,7 +225,10 @@ public sealed class MainForm : Form
 
     private void BindProject(Project project, bool resetScroll)
     {
+        CancelPreview();
         _project = project;
+        ThumbnailService.Reset();
+        _lastState = _savedState = ProjectIO.Serialize(project);
         _timeline.Project = project;
         _timeline.SelectedClipId = null;
         _inspector.SetClip(null);
@@ -195,7 +236,9 @@ public sealed class MainForm : Form
         if (resetScroll) _timeline.ZoomToFit();
         UpdateDurationLabel();
         UpdateTitle();
-        _preview.ClearPreview("项目已载入，点『生成预览』查看效果");
+        _preview.ClearPreview();
+        _ = _preview.ShowFrameAsync(_project);
+        UpdateCommands();
     }
 
     private void UpdateTitle()
@@ -208,8 +251,8 @@ public sealed class MainForm : Form
 
     private void UpdateDurationLabel()
     {
-        _durationLabel.Text = $"总时长 {Theme.ShortTime(_project.Duration)}";
-        _ffmpegLabel.Text = FFmpegLocator.Instance.IsAvailable ? "FFmpeg 就绪" : "FFmpeg 未就绪";
+        _durationLabel.Text = $"总时长 {Theme.Timecode(_project.Duration)}";
+        UpdateTransport();
     }
 
     private void SetStatus(string text)
@@ -225,28 +268,29 @@ public sealed class MainForm : Form
         if (!available) SetStatus("还没有 FFmpeg，先到『设置 → FFmpeg 设置』下载或指定");
     }
 
-    private void PushUndo()
+    // 只在改动提交时记录一次，选中、无效命令和拖动中间帧都不占撤销栈。
+    private void OnProjectEdited(bool rebindInspector = true, bool fromHistory = false)
     {
-        _undo.Record(ProjectIO.Serialize(_project));
-    }
-
-    private void OnProjectEdited(bool rebindInspector = true)
-    {
-        _dirty = true;
+        var state = ProjectIO.Serialize(_project);
+        if (!fromHistory)
+        {
+            if (state == _lastState) return;
+            _undo.Record(_lastState);
+        }
+        _lastState = state;
+        _dirty = state != _savedState;
+        CancelPreview();
+        _preview.ClearPreview(_project.IsEmpty ? "" : "时间线已修改，按空格生成新预览", edited: true);
+        _timeline.RefreshProject();
         UpdateTitle();
         UpdateDurationLabel();
+        _ = _preview.ShowFrameAsync(_project);
+        UpdateCommands();
         if (rebindInspector)
         {
             _inspector.SetClip(_timeline.SelectedClip);
             _inspector.SetProject(_project);
         }
-        if (_preview.HasMedia) _preview.SetStatus("预览已过期");
-        _timeline.Invalidate();
-    }
-
-    private void MarkPreviewStale()
-    {
-        if (_preview.HasMedia) _preview.SetStatus("预览已过期");
     }
 
     // ---------------- 命令 ----------------
@@ -295,8 +339,7 @@ public sealed class MainForm : Form
             _mediaBin.Clear();
             BindProject(project, true);
 
-            var sources = project.Tracks.SelectMany(t => t.Clips).Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase);
-            _mediaBin.AddFiles(sources.Where(File.Exists));
+            _ = _mediaBin.AddFilesAsync(project.SourcePaths(), restoring: true);
             SetStatus("已打开 " + Path.GetFileName(fileName));
         }
         catch (Exception ex)
@@ -320,11 +363,13 @@ public sealed class MainForm : Form
             path = dialog.FileName;
         }
 
+        var previousName = _project.Name;
         try
         {
             _project.Name = Path.GetFileNameWithoutExtension(path);
             ProjectIO.Save(_project, path);
             _projectPath = path;
+            _lastState = _savedState = ProjectIO.Serialize(_project);
             _dirty = false;
             UpdateTitle();
             SetStatus("已保存 " + Path.GetFileName(path));
@@ -332,6 +377,7 @@ public sealed class MainForm : Form
         }
         catch (Exception ex)
         {
+            _project.Name = previousName;
             MessageBox.Show(this, "保存失败：" + ex.Message, "LightCut", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return false;
         }
@@ -339,6 +385,11 @@ public sealed class MainForm : Form
 
     private void ImportMedia()
     {
+        if (!FFmpegLocator.Instance.IsAvailable)
+        {
+            ShowFfmpegSetup();
+            if (!FFmpegLocator.Instance.IsAvailable) return;
+        }
         using var dialog = new OpenFileDialog
         {
             Filter = "媒体文件|*.mp4;*.mov;*.mkv;*.avi;*.webm;*.m4v;*.mp3;*.wav;*.m4a;*.aac;*.flac;*.ogg|所有文件 (*.*)|*.*",
@@ -346,30 +397,26 @@ public sealed class MainForm : Form
             Title = "导入素材"
         };
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        _mediaBin.AddFiles(dialog.FileNames);
+        _ = _mediaBin.AddFilesAsync(dialog.FileNames);
     }
 
     private void AddFromBin(MediaBin.Item item)
     {
         if (item.Info == null) return;
-        PushUndo();
         _timeline.AddClipToAppropriate(item.Path, item.Info, _timeline.PlayheadTime);
-        OnProjectEdited();
+        _timeline.Focus();
+        SetStatus("已添加 " + item.Name);
     }
 
     private void AddTrack(TrackKind kind)
     {
-        PushUndo();
         _project.AddTrack(kind);
-        _timeline.Project = _project;
-        _timeline.ZoomToFit();
         OnProjectEdited();
         SetStatus(kind == TrackKind.Video ? "已添加视频轨" : "已添加音频轨");
     }
 
     private void TidyTracks()
     {
-        PushUndo();
         var removed = 0;
         foreach (var kind in new[] { TrackKind.Video, TrackKind.Audio })
         {
@@ -377,13 +424,12 @@ public sealed class MainForm : Form
             var keep = 1;
             foreach (var track in empty)
             {
-                if (_project.Tracks.Count(t => t.Kind == kind) - removed <= keep) break;
+                if (_project.Tracks.Count(t => t.Kind == kind) <= keep) break;
                 _project.Tracks.Remove(track);
                 removed++;
             }
         }
-        _timeline.Project = _project;
-        OnProjectEdited();
+        if (removed > 0) OnProjectEdited();
         SetStatus(removed > 0 ? $"已清理 {removed} 条空轨" : "没有可清理的空轨");
     }
 
@@ -391,7 +437,6 @@ public sealed class MainForm : Form
     {
         using var dialog = new ProjectSettingsDialog(_project);
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        PushUndo();
         _project.Width = dialog.OutputWidth;
         _project.Height = dialog.OutputHeight;
         _project.Fps = dialog.Fps;
@@ -406,10 +451,18 @@ public sealed class MainForm : Form
         dialog.ShowDialog(this);
         RefreshFfmpegStatus();
         UpdateDurationLabel();
+        if (FFmpegLocator.Instance.IsAvailable)
+        {
+            ThumbnailService.Reset();
+            _ = _mediaBin.AddFilesAsync(_project.SourcePaths(), restoring: true);
+            _ = _preview.ShowFrameAsync(_project);
+        }
     }
 
     private void ExportProject()
     {
+        if (_previewCts != null) { SetStatus("请先等待预览完成或取消生成"); return; }
+        _preview.Pause();
         if (_project.IsEmpty)
         {
             MessageBox.Show(this, "时间线是空的，先放几个片段进去。", "LightCut", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -437,90 +490,84 @@ public sealed class MainForm : Form
 
     private string ComputeProjectHash()
     {
-        var payload = ProjectIO.Serialize(_project) + $"|{_preview.Width}x{_preview.Height}";
-        using var sha = SHA1.Create();
-        var hash = sha.ComputeHash(Encoding.UTF8.GetBytes(payload));
-        return Convert.ToHexString(hash)[..16].ToLowerInvariant();
+        var payload = new StringBuilder(_lastState).Append("|preview-v2");
+        foreach (var source in _project.Tracks.Where(t => t.Enabled).SelectMany(t => t.Clips)
+                     .Where(c => c.Enabled).Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var file = new FileInfo(source);
+            if (!file.Exists) throw new FileNotFoundException("找不到素材：" + file.Name);
+            payload.Append('|').Append(file.Length).Append(':').Append(file.LastWriteTimeUtc.Ticks);
+        }
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload.ToString())))[..24];
     }
 
-    private async Task GeneratePreviewAsync()
+    private void CancelPreview(string? message = null)
     {
-        if (_previewBusy) return;
-        if (_project.IsEmpty)
-        {
-            SetStatus("时间线是空的，先放几个片段");
-            return;
-        }
+        if (_previewCts == null) return;
+        _previewCts.Cancel();
+        _previewCts = null;
+        _preview.SetBusy(false);
+        UpdateCommands();
+        if (message == null) return;
+        _preview.SetStatus(message);
+        SetStatus(message);
+    }
+
+    private async Task GeneratePreviewAsync(bool autoplay)
+    {
+        if (_previewCts != null || _timeline.IsEditing) return;
+        if (_project.IsEmpty) { SetStatus("请先把素材放入时间线"); return; }
         if (!FFmpegLocator.Instance.IsAvailable)
         {
             ShowFfmpegSetup();
             if (!FFmpegLocator.Instance.IsAvailable) return;
         }
 
-        var hash = ComputeProjectHash();
-        var path = Path.Combine(PreviewDirectory, $"p_{hash}.mp4");
-        if (File.Exists(path))
-        {
-            _previewFile = path;
-            _preview.LoadPreview(path, _timeline.PlayheadTime);
-            _preview.SetStatus("代理预览 · 已是最新");
-            SetStatus("预览已就绪");
-            return;
-        }
-
-        _previewBusy = true;
-        _previewCts = new CancellationTokenSource();
-        _preview.SetStatus("正在生成预览 0%");
-        SetStatus("正在渲染低清代理…");
-        _btnExport.Enabled = false;
-
-        var progress = new Progress<RenderProgressInfo>(p =>
-        {
-            if (p.Fraction >= 0) _preview.SetStatus($"正在生成预览 {p.Fraction * 100:0}%");
-        });
-
+        using var job = new CancellationTokenSource();
+        _previewCts = job;
+        _preview.Pause();
+        _preview.SetBusy(true);
+        _preview.SetStatus("正在准备预览…");
+        SetStatus("正在生成预览…");
+        UpdateCommands();
         try
         {
+            var path = Path.Combine(PreviewDirectory, $"p_{ComputeProjectHash()}.mp4");
+            if (File.Exists(path) && new FileInfo(path).Length > 0)
+            {
+                _preview.LoadPreview(path, _timeline.PlayheadTime, autoplay);
+                SetStatus("已加载缓存预览");
+                return;
+            }
+            var progress = new Progress<RenderProgressInfo>(p =>
+            {
+                if (_previewCts == job && p.Fraction >= 0) _preview.SetStatus($"正在生成预览  {p.Fraction:P0}");
+            });
             var result = await RenderEngine.RenderAsync(_project, new RenderOptions
             {
-                OutputPath = path,
-                Preview = true,
-                PreviewHeight = 480,
-                Preset = "ultrafast",
-                Crf = 30
-            }, progress, _previewCts.Token);
+                OutputPath = path, Preview = true, PreviewHeight = 480, Preset = "ultrafast", Crf = 30
+            }, progress, job.Token);
 
-            if (result.Success && File.Exists(path))
-            {
-                _previewFile = path;
-                _preview.LoadPreview(path, _timeline.PlayheadTime);
-                SetStatus($"预览完成（{result.Duration:0.#} 秒，耗时 {result.Elapsed.TotalSeconds:0.#} 秒）");
-            }
-            else
-            {
-                _preview.SetStatus("预览生成失败", true);
-                SetStatus("预览生成失败：" + result.Message);
-                MessageBox.Show(this, result.Message + "\n\n" + Tail(result.Log), "预览失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+            if (job != _previewCts || IsDisposed) return;
+            if (!result.Success) throw new IOException(result.Message);
+            _preview.LoadPreview(path, _timeline.PlayheadTime, autoplay);
+            SetStatus($"预览完成，耗时 {result.Elapsed.TotalSeconds:0.#} 秒");
         }
         catch (Exception ex)
         {
-            _preview.SetStatus("预览生成失败", true);
-            SetStatus("预览生成失败：" + ex.Message);
+            if (job != _previewCts || IsDisposed) return;
+            _preview.SetStatus("预览失败：" + ex.Message, true);
+            SetStatus("预览失败：" + ex.Message);
         }
         finally
         {
-            _previewBusy = false;
-            _previewCts?.Dispose();
-            _previewCts = null;
-            _btnExport.Enabled = true;
+            if (job == _previewCts && !IsDisposed)
+            {
+                _previewCts = null;
+                _preview.SetBusy(false);
+                UpdateCommands();
+            }
         }
-    }
-
-    private static string Tail(string text, int lines = 6)
-    {
-        var all = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
-        return string.Join("\n", all.Skip(Math.Max(0, all.Length - lines)));
     }
 
     private void OpenPreviewCache()
@@ -542,7 +589,7 @@ public sealed class MainForm : Form
     private void ShowAbout()
     {
         MessageBox.Show(this,
-            "LightCut 轻剪 1.0\n\n本地运行的轻量化视频剪辑器。\n只做四件事：拼接、裁剪、变速、多轨混音。\n\n渲染引擎：FFmpeg\n界面：.NET 9 + WinForms",
+            $"LightCut 轻剪 {typeof(MainForm).Assembly.GetName().Version?.ToString(3)}\n\n本地运行的轻量化视频剪辑器。\n只做四件事：拼接、裁剪、变速、多轨混音。\n\n渲染引擎：FFmpeg\n界面：.NET 9 + WinForms",
             "关于 LightCut", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
@@ -564,15 +611,11 @@ public sealed class MainForm : Form
 
     private void ApplySnapshot(string json)
     {
-        var project = ProjectIO.Deserialize(json);
-        _dirty = true;
-        _timeline.Project = project;
-        _project = project;
-        _timeline.SelectedClipId = null;
-        _inspector.SetClip(null);
-        _inspector.SetProject(project);
-        UpdateTitle();
-        UpdateDurationLabel();
+        var name = _project.Name;
+        _project = ProjectIO.Deserialize(json);
+        _project.Name = name;
+        _timeline.RestoreProject(_project);
+        OnProjectEdited(fromHistory: true);
     }
 
     // ---------------- 布局 ----------------
@@ -607,9 +650,9 @@ public sealed class MainForm : Form
         _ffmpegLabel.SetBounds(w - 290, 3, 276, 18);
 
         var x = 16;
-        foreach (var b in new[] { _btnNew, _btnOpen, _btnSave, _btnImport })
+        foreach (var b in new[] { _btnNew, _btnOpen, _btnSave, _btnImport, _btnUndo, _btnRedo })
         {
-            b.Location = new Point(x, 9);
+            b.Location = new Point(x, (topHeight - b.Height) / 2);
             x += b.Width + 8;
         }
 
@@ -630,7 +673,7 @@ public sealed class MainForm : Form
         _btnZoomIn.Location = new Point(_btnFit.Left - 4 - _btnZoomIn.Width, 5);
         _btnZoomOut.Location = new Point(_btnZoomIn.Left - 4 - _btnZoomOut.Width, 5);
         _chkSnap.Location = new Point(_btnZoomOut.Left - 56, 10);
-        _durationLabel.SetBounds(_btnZoomOut.Left - 196, 5, 130, 26);
+        _durationLabel.SetBounds(_btnZoomOut.Left - 218, 5, 152, 26);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -646,16 +689,27 @@ public sealed class MainForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        if (_timeline.IsEditing) return base.ProcessCmdKey(ref msg, keyData);
+        if (_inspector.ContainsFocus && (keyData == Keys.Delete || keyData == Keys.Left || keyData == Keys.Right ||
+            keyData == Keys.Home || keyData == Keys.End)) return base.ProcessCmdKey(ref msg, keyData);
         if (keyData == Keys.Space)
         {
             _preview.TogglePlay();
             return true;
         }
-        if (keyData == Keys.Delete)
+        if (keyData == Keys.Delete && !_mediaBin.ContainsFocus) return _timeline.DeleteSelected();
+        if (keyData == (Keys.Control | Keys.D)) return _timeline.DuplicateSelected();
+        if (keyData == (Keys.Control | Keys.Shift | Keys.S)) { SaveProject(true); return true; }
+        if (keyData is Keys.Left or Keys.Right or Keys.Home or Keys.End)
         {
-            PushUndo();
-            if (_timeline.DeleteSelected()) return true;
-            UndoLastRecord();
+            _preview.Pause();
+            _timeline.PlayheadTime = keyData switch
+            {
+                Keys.Home => 0,
+                Keys.End => _project.Duration,
+                _ => Math.Clamp(_timeline.PlayheadTime + (keyData == Keys.Left ? -1 : 1) / _project.Fps, 0, _project.Duration)
+            };
+            return true;
         }
         if (keyData == (Keys.Control | Keys.Z)) { Undo(); return true; }
         if (keyData == (Keys.Control | Keys.Y)) { Redo(); return true; }
@@ -666,8 +720,7 @@ public sealed class MainForm : Form
         if (keyData == (Keys.Control | Keys.I)) { ImportMedia(); return true; }
         if (keyData == Keys.S)
         {
-            PushUndo();
-            if (!_timeline.SplitAtPlayhead()) UndoLastRecord();
+            _timeline.SplitAtPlayhead();
             return true;
         }
         return base.ProcessCmdKey(ref msg, keyData);
@@ -681,7 +734,7 @@ public sealed class MainForm : Form
             return;
         }
         _closingConfirmed = true;
-        _previewCts?.Cancel();
+        CancelPreview();
         base.OnFormClosing(e);
     }
 

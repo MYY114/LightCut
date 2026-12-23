@@ -13,19 +13,19 @@ public sealed record DownloadProgress(long ReceivedBytes, long TotalBytes)
 }
 
 /// <summary>
-/// 负责定位 FFmpeg。查找顺序：环境变量 → 用户手动指定 → 程序目录 tools → 用户数据目录 bin → PATH。
+/// 负责定位 FFmpeg。查找顺序：环境变量 → 用户手动指定 → 程序目录 bin / tools → 用户数据目录 bin → PATH。
 /// </summary>
 public sealed class FFmpegLocator
 {
     public const string DownloadUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
     public const string MirrorBase = "https://registry.npmmirror.com/-/binary/ffmpeg-static/b6.1.1";
 
-    private static FFmpegLocator? _instance;
-    public static FFmpegLocator Instance => _instance ??= new FFmpegLocator();
+    public static FFmpegLocator Instance { get; } = new();
 
     private string? _ffmpeg;
     private string? _ffprobe;
-    private bool _resolved;
+    private readonly object _sync = new();
+    private volatile bool _resolved;
 
     public string? FFmpegPath { get { EnsureResolved(); return _ffmpeg; } }
     public string? FFprobePath { get { EnsureResolved(); return _ffprobe; } }
@@ -39,16 +39,27 @@ public sealed class FFmpegLocator
 
     public void Refresh()
     {
-        _resolved = false;
-        _ffmpeg = null;
-        _ffprobe = null;
+        lock (_sync)
+        {
+            _resolved = false;
+            _ffmpeg = null;
+            _ffprobe = null;
+        }
     }
 
     private void EnsureResolved()
     {
         if (_resolved) return;
-        _resolved = true;
+        lock (_sync)
+        {
+            if (_resolved) return;
+            ResolvePaths();
+            _resolved = true;
+        }
+    }
 
+    private void ResolvePaths()
+    {
         var candidates = new List<string>();
 
         var env = Environment.GetEnvironmentVariable("LIGHTCUT_FFMPEG");
@@ -57,6 +68,7 @@ public sealed class FFmpegLocator
         var configured = ReadConfiguredPath();
         if (!string.IsNullOrWhiteSpace(configured)) candidates.Add(configured);
 
+        candidates.Add(Path.Combine(AppDir, "bin", "ffmpeg.exe"));
         candidates.Add(Path.Combine(ToolsDir, "ffmpeg.exe"));
         candidates.Add(Path.Combine(BinDir, "ffmpeg.exe"));
 
@@ -114,37 +126,58 @@ public sealed class FFmpegLocator
     {
         Directory.CreateDirectory(UserDataDir);
 
-        Exception? firstError = null;
+        var stage = Path.Combine(UserDataDir, $"download-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(stage);
+        try
+        {
+            await FetchAsync(stage, progress, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            Directory.CreateDirectory(BinDir);
+            // 两个文件均已完整解压后才替换本地程序，取消下载不会截断已有文件。
+            foreach (var name in new[] { "ffmpeg.exe", "ffprobe.exe" })
+                File.Move(Path.Combine(stage, name), Path.Combine(BinDir, name), overwrite: true);
+            Refresh();
+            if (!IsAvailable) throw new InvalidOperationException("FFmpeg 解压完成，但未找到可执行文件。");
+        }
+        finally
+        {
+            try { Directory.Delete(stage, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    private static async Task FetchAsync(string stage, IProgress<DownloadProgress>? progress, CancellationToken token)
+    {
+        Exception? firstError;
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(150));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, timeout.Token);
-            await DownloadFromGithubAsync(progress, linked.Token).ConfigureAwait(false);
+            await DownloadFromGithubAsync(stage, progress, linked.Token).ConfigureAwait(false);
+            return;
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             firstError = ex;
         }
 
-        if (!IsAvailable)
+        token.ThrowIfCancellationRequested();
+        try
         {
-            try
-            {
-                await DownloadFromMirrorAsync(progress, token).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                throw new InvalidOperationException("下载 FFmpeg 失败：" + (firstError?.Message ?? "") + " / " + ex.Message, ex);
-            }
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(150));
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, timeout.Token);
+            await DownloadFromMirrorAsync(stage, progress, linked.Token).ConfigureAwait(false);
         }
-
-        Refresh();
-        if (!IsAvailable) throw new InvalidOperationException("FFmpeg 解压完成，但未找到可执行文件。");
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException("下载 FFmpeg 失败：" + (firstError?.Message ?? "") + " / " + ex.Message, ex);
+        }
     }
 
-    private async Task DownloadFromGithubAsync(IProgress<DownloadProgress>? progress, CancellationToken token)
+    private static async Task DownloadFromGithubAsync(string stage, IProgress<DownloadProgress>? progress, CancellationToken token)
     {
-        var zipPath = Path.Combine(UserDataDir, "ffmpeg-download.zip");
+        var zipPath = Path.Combine(stage, "ffmpeg-download.zip");
 
         using (var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) })
         using (var response = await http.GetAsync(DownloadUrl, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false))
@@ -165,21 +198,20 @@ public sealed class FFmpegLocator
             }
         }
 
-        await Task.Run(() => ExtractBinaries(zipPath), token).ConfigureAwait(false);
+        await Task.Run(() => ExtractBinaries(zipPath, stage), token).ConfigureAwait(false);
         try { File.Delete(zipPath); } catch { }
     }
 
-    private async Task DownloadFromMirrorAsync(IProgress<DownloadProgress>? progress, CancellationToken token)
+    private static async Task DownloadFromMirrorAsync(string stage, IProgress<DownloadProgress>? progress, CancellationToken token)
     {
-        Directory.CreateDirectory(BinDir);
         var files = new[] { ("ffmpeg.exe", "ffmpeg-win32-x64.gz"), ("ffprobe.exe", "ffprobe-win32-x64.gz") };
-        var totalSteps = files.Length;
+
 
         using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(10) };
         for (var i = 0; i < files.Length; i++)
         {
             var (exeName, remoteName) = files[i];
-            var dest = Path.Combine(BinDir, exeName);
+            var dest = Path.Combine(stage, exeName);
             var temp = dest + ".gz";
 
             using (var response = await http.GetAsync($"{MirrorBase}/{remoteName}", HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false))
@@ -207,22 +239,23 @@ public sealed class FFmpegLocator
                 await gzip.CopyToAsync(output, token).ConfigureAwait(false);
             }
             try { File.Delete(temp); } catch { }
-            progress?.Report(new DownloadProgress(totalSteps * 1000, totalSteps * 1000));
+            token.ThrowIfCancellationRequested();
         }
     }
 
-    private static void ExtractBinaries(string zipPath)
+    private static void ExtractBinaries(string zipPath, string stage)
     {
-        Directory.CreateDirectory(BinDir);
         using var archive = ZipFile.OpenRead(zipPath);
         var wanted = new[] { "ffmpeg.exe", "ffprobe.exe" };
         foreach (var entry in archive.Entries)
         {
             var fileName = Path.GetFileName(entry.FullName);
             if (!wanted.Contains(fileName, StringComparer.OrdinalIgnoreCase)) continue;
-            var dest = Path.Combine(BinDir, fileName);
+            var dest = Path.Combine(stage, fileName);
             entry.ExtractToFile(dest, true);
         }
+        if (wanted.Any(name => !File.Exists(Path.Combine(stage, name))))
+            throw new InvalidDataException("压缩包缺少 ffmpeg.exe 或 ffprobe.exe。");
     }
 
     /// <summary>运行 ffmpeg -version 做一次探活。</summary>
@@ -245,8 +278,11 @@ public sealed class FFmpegLocator
             };
             using var p = Process.Start(psi);
             if (p == null) return false;
-            var text = p.StandardOutput.ReadToEnd();
-            p.WaitForExit(5000);
+            var output = p.StandardOutput.ReadToEndAsync();
+            var errors = p.StandardError.BaseStream.CopyToAsync(Stream.Null);
+            if (!MediaProbe.WaitForProcess(p, 5000)) { message = "FFmpeg 响应超时"; return false; }
+            var text = output.GetAwaiter().GetResult();
+            errors.GetAwaiter().GetResult();
             message = text.Split('\n').FirstOrDefault()?.Trim() ?? "";
             return p.ExitCode == 0;
         }

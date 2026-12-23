@@ -41,6 +41,7 @@ public static class FilterGraphBuilder
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var track in project.Tracks)
         {
+            if (!track.Enabled) continue;
             foreach (var clip in track.Clips)
             {
                 if (!clip.Enabled) continue;
@@ -54,7 +55,8 @@ public static class FilterGraphBuilder
         return null;
     }
 
-    public static FilterGraph Build(Project project, int outputWidth, int outputHeight, double outputFps, bool includeAudio = true)
+    public static FilterGraph Build(Project project, int outputWidth, int outputHeight, double outputFps,
+        bool includeAudio = true, CancellationToken token = default)
     {
         var graph = new FilterGraph
         {
@@ -76,9 +78,13 @@ public static class FilterGraphBuilder
         var entries = new List<Entry>();
         foreach (var track in project.Tracks)
         {
+            if (!track.Enabled) continue;
             foreach (var clip in track.Clips.Where(c => c.Enabled))
             {
-                var info = MediaProbe.Probe(clip.SourcePath);
+                token.ThrowIfCancellationRequested();
+                var info = MediaProbe.Probe(clip.SourcePath, token: token);
+                if (info == null || (!info.HasVideo && !info.HasAudio))
+                    throw new InvalidDataException($"无法读取素材「{clip.Label}」，请检查文件是否损坏或已被替换。");
                 entries.Add(new Entry(track, clip, index, info));
                 inputs.Add("-i");
                 inputs.Add(clip.SourcePath);
@@ -161,7 +167,7 @@ public static class FilterGraphBuilder
 
                 parts.Add("aformat=sample_rates=48000:channel_layouts=stereo:sample_fmts=fltp");
 
-                var delayMs = (int)Math.Max(0, Math.Round(clip.TimelineStart * 1000));
+                var delayMs = (long)Math.Max(0, Math.Round(clip.TimelineStart * 1000));
                 if (delayMs > 0) parts.Add($"adelay={delayMs}:all=1");
 
                 var label = $"ca{audioIndex++}";

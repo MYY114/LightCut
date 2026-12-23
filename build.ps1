@@ -9,6 +9,7 @@
       .\build.ps1 -Runtime win-arm64  # 指定 RID
 #>
 param(
+    [ValidatePattern('^win-(x64|arm64|x86)$')]
     [string]$Runtime = "win-x64",
     [switch]$SelfContained,
     [switch]$SkipZip
@@ -22,13 +23,19 @@ try {
     $csproj = Join-Path $root "src\LightCut\LightCut.csproj"
     if (-not (Test-Path $csproj)) { throw "找不到工程文件：$csproj" }
 
-    $version = "1.0.0"
-    $match = Select-String -Path $csproj -Pattern '<Version>([^<]+)</Version>' | Select-Object -First 1
-    if ($match) { $version = $match.Matches[0].Groups[1].Value }
+    $version = ([xml](Get-Content -LiteralPath $csproj -Raw)).Project.PropertyGroup.Version
+    if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "无效的版本号：$version" }
 
     $name = "LightCut-$version-$Runtime"
     $outDir = Join-Path $root "dist\$name"
-    if (Test-Path $outDir) { Remove-Item $outDir -Recurse -Force }
+    $dist = [IO.Path]::GetFullPath((Join-Path $root "dist"))
+    if (Test-Path -LiteralPath $outDir) {
+        $old = Get-Item -LiteralPath $outDir
+        if ($old.Parent.FullName -ne $dist -or $old.LinkType -or (Get-Item -LiteralPath $dist).LinkType) {
+            throw "请检查发布目录：$outDir"
+        }
+        Remove-Item -LiteralPath $old.FullName -Recurse -Force
+    }
 
     $selfContainedArg = if ($SelfContained) { "true" } else { "false" }
 
@@ -37,6 +44,7 @@ try {
         -c Release `
         -r $Runtime `
         --self-contained $selfContainedArg `
+        -p:DebugType=None `
         -o $outDir `
         --nologo
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败（exit $LASTEXITCODE）" }

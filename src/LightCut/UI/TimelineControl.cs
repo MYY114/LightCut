@@ -30,6 +30,9 @@ public sealed class TimelineControl : Control
     private double _origStart, _origIn, _origOut;
     private double _snapTime = -1;
     private double _scrollGrab;
+    private Track? _originalTrack;
+    private bool _moved;
+    public bool IsEditing => _dragClip != null;
 
     public TimelineControl()
     {
@@ -37,10 +40,18 @@ public sealed class TimelineControl : Control
         BackColor = Theme.Bg;
         TabStop = true;
         AllowDrop = true;
-        ThumbnailService.ThumbnailReady += () =>
-        {
-            if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(Invalidate));
-        };
+        ThumbnailService.ThumbnailReady += OnThumbnailReady;
+    }
+
+    private void OnThumbnailReady()
+    {
+        if (!IsDisposed && IsHandleCreated) BeginInvoke(new Action(Invalidate));
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) ThumbnailService.ThumbnailReady -= OnThumbnailReady;
+        base.Dispose(disposing);
     }
 
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
@@ -48,7 +59,7 @@ public sealed class TimelineControl : Control
 
     public event EventHandler? SelectionChanged;
     public event EventHandler? PlayheadChanged;
-    public event EventHandler? BeginEdit;
+    public event EventHandler? DragStarted;
     public event EventHandler? Changed;
     public event EventHandler<string>? StatusMessage;
     public event EventHandler<Clip>? ClipActivated;
@@ -60,6 +71,10 @@ public sealed class TimelineControl : Control
         set
         {
             _project = value;
+            _playhead = 0;
+            _drag = DragMode.None;
+            _dragClip = null;
+            _dragTrack = null;
             _selectedClipId = null;
             _verticalOffset = 0;
             _scrollSeconds = 0;
@@ -110,13 +125,32 @@ public sealed class TimelineControl : Control
         get => _zoom;
         set
         {
-            _zoom = Math.Clamp(value, 12, 400);
+            _zoom = Math.Clamp(value, MinZoom, 400);
             ClampScroll();
             Invalidate();
         }
     }
 
-    public void RefreshProject() => Invalidate();
+    public void RefreshProject()
+    {
+        _playhead = Math.Min(_playhead, TotalDuration);
+        ClampScroll();
+        Invalidate();
+    }
+
+    public void RestoreProject(Project project)
+    {
+        _project = project;
+        if (SelectedClip == null) _selectedClipId = null;
+        RefreshProject();
+    }
+
+    public void FollowPlayback(double seconds)
+    {
+        _playhead = Math.Clamp(seconds, 0, TotalDuration);
+        EnsurePlayheadVisible();
+        Invalidate();
+    }
 
     public void SelectClip(string? clipId, bool raiseEvent = true)
     {
@@ -138,6 +172,8 @@ public sealed class TimelineControl : Control
     {
         var max = Math.Max(0, TotalDuration + 4 - VisibleDuration);
         _scrollSeconds = Math.Clamp(_scrollSeconds, 0, max);
+        var rows = _project?.Tracks.Sum(t => t.Kind == TrackKind.Video ? VideoTrackHeight : AudioTrackHeight) ?? 0;
+        _verticalOffset = Math.Clamp(_verticalOffset, 0, Math.Max(0, rows + RulerHeight + ScrollBarHeight - Height));
     }
 
     private void EnsurePlayheadVisible()
@@ -148,10 +184,12 @@ public sealed class TimelineControl : Control
         ClampScroll();
     }
 
+    private double MinZoom => Math.Clamp((Width - HeaderWidth - 20) / Math.Max(4, TotalDuration), 0.01, 12);
+
     public void ZoomToFit()
     {
         var duration = Math.Max(4, TotalDuration);
-        _zoom = Math.Clamp((Width - HeaderWidth - 20) / duration, 12, 400);
+        _zoom = Math.Clamp((Width - HeaderWidth - 20) / duration, MinZoom, 400);
         _scrollSeconds = 0;
         Invalidate();
     }
@@ -194,6 +232,7 @@ public sealed class TimelineControl : Control
 
     private (Track Track, Clip Clip, TrackLayout Layout)? HitTest(Point p)
     {
+        if (p.X < HeaderWidth || p.Y < RulerHeight || p.Y >= Height - ScrollBarHeight) return null;
         foreach (var layout in BuildLayout())
         {
             if (p.Y < layout.Lane.Top || p.Y > layout.Lane.Bottom) continue;
@@ -249,8 +288,9 @@ public sealed class TimelineControl : Control
             using (var brush = new SolidBrush(accent))
                 g.FillRectangle(brush, new Rectangle(0, layout.Header.Y, 3, layout.Header.Height));
 
+            using var format = new StringFormat { FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter };
             using (var brush = new SolidBrush(Theme.Text))
-                g.DrawString(layout.Track.Name, Theme.UiBold, brush, new RectangleF(12, layout.Header.Y + 7, HeaderWidth - 46, 18), new StringFormat { FormatFlags = StringFormatFlags.NoWrap, Trimming = StringTrimming.EllipsisCharacter });
+                g.DrawString(layout.Track.Name, Theme.UiBold, brush, new RectangleF(12, layout.Header.Y + 7, HeaderWidth - 46, 18), format);
 
             var kindText = layout.Track.Kind == TrackKind.Video ? "视频" : "音频";
             using (var brush = new SolidBrush(Theme.TextFaint))
@@ -259,7 +299,7 @@ public sealed class TimelineControl : Control
             // 静音按钮
             var muteRect = MuteRect(layout);
             using (var brush = new SolidBrush(layout.Track.Muted ? Theme.Danger : Theme.TextFaint))
-                g.DrawString(layout.Track.Muted ? "🔇" : "🔊", new Font("Segoe UI Emoji", 8f), brush, muteRect.X, muteRect.Y);
+                g.DrawString(layout.Track.Muted ? "🔇" : "🔊", Theme.MuteIcon, brush, muteRect.X, muteRect.Y);
 
             using (var pen = new Pen(Theme.BorderSoft))
                 g.DrawLine(pen, 0, layout.Header.Bottom - 1, Width, layout.Header.Bottom - 1);
@@ -271,7 +311,9 @@ public sealed class TimelineControl : Control
                 g.DrawLine(pen, layout.Lane.Left, layout.Lane.Bottom - 1, layout.Lane.Right, layout.Lane.Bottom - 1);
         }
 
-        // 片段
+        // 限制长片段和缩略图的绘制范围，避免覆盖轨道头。
+        var laneState = g.Save();
+        g.SetClip(laneArea, CombineMode.Intersect);
         foreach (var layout in layouts)
         {
             if (layout.Lane.Bottom < RulerHeight || layout.Lane.Top > Height) continue;
@@ -300,6 +342,7 @@ public sealed class TimelineControl : Control
                 });
         }
 
+        g.Restore(laneState);
         DrawRuler(g);
         DrawScrollBar(g);
         DrawEmptyHint(g, laneArea);
@@ -359,10 +402,10 @@ public sealed class TimelineControl : Control
 
     private double PickStep()
     {
-        var candidates = new[] { 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600 };
+        var candidates = new[] { 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200 };
         foreach (var c in candidates)
             if (c * _zoom >= 64) return c;
-        return 600;
+        return 7200;
     }
 
     private void DrawClip(Graphics g, Clip clip, TrackLayout layout)
@@ -387,13 +430,15 @@ public sealed class TimelineControl : Control
             {
                 var tileWidth = Math.Max(1, (int)(thumb.Width * (double)rect.Height / Math.Max(1, thumb.Height)));
                 var src = new Rectangle(0, 0, thumb.Width, thumb.Height);
+                var saved = g.Save();
                 g.SetClip(path, CombineMode.Intersect);
-                for (var x = rect.X; x < rect.Right; x += tileWidth)
+                var first = rect.X + Math.Max(0, (HeaderWidth - rect.X) / tileWidth) * tileWidth;
+                for (var x = first; x < Math.Min(rect.Right, Width); x += tileWidth)
                     g.DrawImage(thumb, new Rectangle(x, rect.Y, tileWidth, rect.Height), src, GraphicsUnit.Pixel);
                 using (var veil = new LinearGradientBrush(rect,
                            Color.FromArgb(200, 16, 24, 38), Color.FromArgb(96, 16, 24, 38), 0f))
                     g.FillRectangle(veil, rect);
-                g.ResetClip();
+                g.Restore(saved);
             }
         }
 
@@ -409,6 +454,7 @@ public sealed class TimelineControl : Control
         }
 
         // 文字：底部半透明暗底板，避免压在胶片条上看不清
+        if (rect.Width < 26) return;
         var label = clip.Label;
         using (var fmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
         {
@@ -423,7 +469,7 @@ public sealed class TimelineControl : Control
             var info = $"{clip.Duration:0.0}s";
             if (Math.Abs(clip.Speed - 1) > 0.001) info += $"  {clip.Speed:0.##}×";
             if (clip.Volume <= 0.001) info += "  🔇";
-            if (rect.Width > 88)
+            if (rect.Width > 88 && rect.Height >= 42)
             {
                 var infoWidth = Math.Min(Math.Max(44, (int)g.MeasureString(info, Theme.MonoSmall).Width + 12), rect.Width - 8);
                 var infoPlate = new Rectangle(rect.X + 4, rect.Bottom - 20, infoWidth, 16);
@@ -476,14 +522,19 @@ public sealed class TimelineControl : Control
     {
         base.OnMouseDown(e);
         Focus();
-        if (_project == null) return;
+        if (_project == null || e.Button != MouseButtons.Left) return;
 
         // 滚动条
         var scrollTrack = new Rectangle(HeaderWidth, Height - ScrollBarHeight, Math.Max(0, Width - HeaderWidth), ScrollBarHeight);
-        if (scrollTrack.Contains(e.Location) && TotalDuration * _zoom > Width - HeaderWidth)
+        var total = Math.Max(TotalDuration + 4, VisibleDuration);
+        if (scrollTrack.Contains(e.Location) && total > VisibleDuration)
         {
+            var thumb = Math.Max(28, (int)(scrollTrack.Width * VisibleDuration / total));
+            var travel = Math.Max(1, scrollTrack.Width - thumb);
+            var left = HeaderWidth + travel * _scrollSeconds / (total - VisibleDuration);
             _drag = DragMode.ScrollBar;
-            _scrollGrab = XToTime(e.X);
+            _scrollGrab = e.X >= left && e.X <= left + thumb ? e.X - left : thumb / 2.0;
+            ScrollToThumb(e.X);
             return;
         }
 
@@ -503,7 +554,6 @@ public sealed class TimelineControl : Control
                 if (!layout.Header.Contains(e.Location)) continue;
                 if (MuteRect(layout).Contains(e.Location))
                 {
-                    BeginEdit?.Invoke(this, EventArgs.Empty);
                     layout.Track.Muted = !layout.Track.Muted;
                     Changed?.Invoke(this, EventArgs.Empty);
                     StatusMessage?.Invoke(this, (layout.Track.Muted ? "已静音 " : "已取消静音 ") + layout.Track.Name);
@@ -527,11 +577,13 @@ public sealed class TimelineControl : Control
         var rect = ClipRect(hit.Value.Clip, hit.Value.Layout);
 
         DragMode mode;
-        if (e.X - rect.Left <= HandleWidth) mode = DragMode.TrimStart;
+        if (rect.Width <= HandleWidth * 2 + 3) mode = DragMode.Move;
+        else if (e.X - rect.Left <= HandleWidth) mode = DragMode.TrimStart;
         else if (rect.Right - e.X <= HandleWidth) mode = DragMode.TrimEnd;
         else mode = DragMode.Move;
 
-        BeginEdit?.Invoke(this, EventArgs.Empty);
+        _originalTrack = hit.Value.Track;
+        _moved = false;
         _drag = mode;
         _dragOrigin = e.Location;
         _dragClip = hit.Value.Clip;
@@ -543,9 +595,19 @@ public sealed class TimelineControl : Control
         Invalidate();
     }
 
+    private void ScrollToThumb(int x)
+    {
+        var total = Math.Max(TotalDuration + 4, VisibleDuration);
+        var width = Width - HeaderWidth;
+        var thumb = Math.Max(28, (int)(width * VisibleDuration / total));
+        _scrollSeconds = (x - HeaderWidth - _scrollGrab) / Math.Max(1, width - thumb) * (total - VisibleDuration);
+        ClampScroll();
+        Invalidate();
+    }
+
     private void SetPlayheadFromX(int x)
     {
-        var t = Math.Clamp(XToTime(x), 0, Math.Max(0.1, TotalDuration));
+        var t = Math.Clamp(XToTime(x), 0, TotalDuration);
         _playhead = t;
         Invalidate();
         PlayheadChanged?.Invoke(this, EventArgs.Empty);
@@ -569,15 +631,18 @@ public sealed class TimelineControl : Control
 
         if (_drag == DragMode.ScrollBar)
         {
-            var delta = _scrollGrab - XToTime(e.X) + _scrollSeconds;
-            _scrollSeconds = Math.Max(0, delta);
-            ClampScroll();
-            Invalidate();
+            ScrollToThumb(e.X);
             return;
         }
 
         if (_dragClip == null || _dragTrack == null || _project == null) return;
 
+        if (!_moved)
+        {
+            if (Math.Abs(e.X - _dragOrigin.X) + Math.Abs(e.Y - _dragOrigin.Y) < 3) return;
+            _moved = true;
+            DragStarted?.Invoke(this, EventArgs.Empty);
+        }
         var deltaSeconds = (e.X - _dragOrigin.X) / _zoom;
 
         switch (_drag)
@@ -609,48 +674,20 @@ public sealed class TimelineControl : Control
                     }
                 }
 
-                // 同轨防重叠
                 var free = _dragTrack.FindFreeStart(rawStart, duration, _dragClip.Id);
-                if (Math.Abs(free - rawStart) > 1e-6 && !ModifierKeys.HasFlag(Keys.Shift))
-                {
-                    // 允许吸附到相邻片段边缘，否则向后顺延
-                    var before = _dragTrack.Clips.Where(c => c.Id != _dragClip.Id && c.TimelineEnd <= rawStart + 1e-6)
-                                               .Select(c => c.TimelineEnd).DefaultIfEmpty(0).Max();
-                    free = Math.Max(rawStart, before);
-                    if (_dragTrack.Overlapping(free, free + duration, _dragClip.Id).Any())
-                        free = _dragTrack.FindFreeStart(free, duration, _dragClip.Id);
-                }
-
+                if (Math.Abs(free - rawStart) > 1e-6) _snapTime = -1;
                 _dragClip.TimelineStart = Math.Max(0, free);
                 _dragTrack.SortClips();
                 break;
             }
             case DragMode.TrimStart:
-            {
-                var speed = _dragClip.Speed;
-                var newIn = _origIn + deltaSeconds * speed;
-                newIn = Math.Clamp(newIn, 0, _origOut - 0.1);
-                var shift = (newIn - _origIn) / speed;
-                var newStart = Math.Max(0, _origStart + shift);
-                _dragClip.InPoint = newIn;
-                _dragClip.TimelineStart = newStart;
-                if (_dragClip.TimelineEnd > _dragClip.SourceDuration / speed + 0.01)
-                    _dragClip.OutPoint = Math.Min(_dragClip.SourceDuration, _origOut);
-                _dragTrack.SortClips();
+                _dragTrack.TrimStart(_dragClip, _origStart, _origIn, deltaSeconds);
                 break;
-            }
             case DragMode.TrimEnd:
-            {
-                var speed = _dragClip.Speed;
-                var newOut = _origOut + deltaSeconds * speed;
-                newOut = Math.Min(_dragClip.SourceDuration, Math.Max(_origIn + 0.1, newOut));
-                _dragClip.OutPoint = newOut;
-                _dragTrack.SortClips();
+                _dragTrack.TrimEnd(_dragClip, _origOut, deltaSeconds);
                 break;
-            }
         }
 
-        Changed?.Invoke(this, EventArgs.Empty);
         Invalidate();
     }
 
@@ -666,7 +703,7 @@ public sealed class TimelineControl : Control
 
     private double SnapTime(double time, Clip exclude, double threshold)
     {
-        var candidates = new List<double> { 0, _playhead, TotalDuration };
+        var candidates = new List<double> { 0, _playhead };
         foreach (var track in _project!.Tracks)
             foreach (var clip in track.Clips)
             {
@@ -694,22 +731,30 @@ public sealed class TimelineControl : Control
     {
         base.OnMouseUp(e);
 
-        if (_drag is DragMode.Move or DragMode.TrimStart or DragMode.TrimEnd)
-        {
-            var clip = _dragClip;
-            if (clip != null)
-            {
-                clip.OutPoint = Math.Min(clip.SourceDuration, Math.Max(clip.InPoint + 0.1, clip.OutPoint));
-                clip.TimelineStart = Math.Max(0, clip.TimelineStart);
-            }
-            Changed?.Invoke(this, EventArgs.Empty);
-            StatusMessage?.Invoke(this, "片段已更新");
-        }
+        FinishDrag();
+    }
 
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture) FinishDrag();
+    }
+
+    private void FinishDrag()
+    {
+        var changed = _moved && _dragClip != null && (_dragTrack != _originalTrack ||
+            _origStart != _dragClip.TimelineStart || _origIn != _dragClip.InPoint || _origOut != _dragClip.OutPoint);
+        _originalTrack = null;
+        _moved = false;
         _drag = DragMode.None;
         _dragClip = null;
         _dragTrack = null;
         _snapTime = -1;
+        if (changed)
+        {
+            Changed?.Invoke(this, EventArgs.Empty);
+            StatusMessage?.Invoke(this, "片段已更新");
+        }
         Invalidate();
     }
 
@@ -721,7 +766,7 @@ public sealed class TimelineControl : Control
         var hit = HitTest(p);
         if (hit == null) { Cursor = Cursors.Default; return; }
         var rect = ClipRect(hit.Value.Clip, hit.Value.Layout);
-        Cursor = p.X - rect.Left <= HandleWidth || rect.Right - p.X <= HandleWidth ? Cursors.SizeWE : Cursors.SizeAll;
+        Cursor = rect.Width > HandleWidth * 2 + 3 && (p.X - rect.Left <= HandleWidth || rect.Right - p.X <= HandleWidth) ? Cursors.SizeWE : Cursors.SizeAll;
     }
 
     protected override void OnMouseWheel(MouseEventArgs e)
@@ -733,7 +778,7 @@ public sealed class TimelineControl : Control
         {
             var anchorTime = XToTime(e.X);
             var factor = e.Delta > 0 ? 1.18 : 1 / 1.18;
-            var newZoom = Math.Clamp(_zoom * factor, 12, 400);
+            var newZoom = Math.Clamp(_zoom * factor, MinZoom, 400);
             var anchorX = e.X - HeaderWidth;
             _zoom = newZoom;
             _scrollSeconds = Math.Max(0, anchorTime - anchorX / _zoom);
@@ -741,7 +786,8 @@ public sealed class TimelineControl : Control
         }
         else if (ModifierKeys.HasFlag(Keys.Shift))
         {
-            _verticalOffset = Math.Max(0, _verticalOffset - e.Delta);
+            _verticalOffset -= e.Delta / 2;
+            ClampScroll();
         }
         else
         {
@@ -763,16 +809,18 @@ public sealed class TimelineControl : Control
     public bool SplitAtPlayhead()
     {
         if (_project == null) return false;
-        var located = _project.Locate(_selectedClipId ?? "") ?? _project.Tracks
-            .SelectMany(t => t.Clips.Select(c => (Track: t, Clip: c)))
-            .Where(x => _playhead > x.Clip.TimelineStart + 0.05 && _playhead < x.Clip.TimelineEnd - 0.05)
-            .Select(x => ((Track, Clip)?)(x.Track, x.Clip))
-            .FirstOrDefault();
-
-        if (located == null) return false;
+        var located = _selectedClipId != null ? _project.Locate(_selectedClipId) :
+            _project.VideoTracks.Reverse().Concat(_project.AudioTracks)
+                .Where(t => t.Enabled)
+                .SelectMany(t => t.Clips.Where(c => c.CanSplitAt(_playhead)).Select(c => ((Track, Clip)?)(t, c)))
+                .FirstOrDefault();
+        if (located == null || !located.Value.Item1.Enabled || !located.Value.Item2.CanSplitAt(_playhead))
+        {
+            StatusMessage?.Invoke(this, "请将播放头移到要分割的片段内部，并在两端留出足够时长");
+            return false;
+        }
         var (track, clip) = located.Value;
 
-        BeginEdit?.Invoke(this, EventArgs.Empty);
         var cutSource = clip.InPoint + (_playhead - clip.TimelineStart) * clip.Speed;
         var right = new Clip
         {
@@ -802,7 +850,6 @@ public sealed class TimelineControl : Control
         if (_project == null || _selectedClipId == null) return false;
         var located = _project.Locate(_selectedClipId);
         if (located == null) return false;
-        BeginEdit?.Invoke(this, EventArgs.Empty);
         located.Value.Track.Clips.Remove(located.Value.Clip);
         SelectClip(null);
         Changed?.Invoke(this, EventArgs.Empty);
@@ -817,7 +864,6 @@ public sealed class TimelineControl : Control
         var located = _project.Locate(_selectedClipId);
         if (located == null) return false;
         var (track, clip) = located.Value;
-        BeginEdit?.Invoke(this, EventArgs.Empty);
         var copy = clip.Clone();
         copy.TimelineStart = track.FindFreeStart(clip.TimelineEnd, clip.Duration);
         track.Clips.Add(copy);
@@ -831,8 +877,8 @@ public sealed class TimelineControl : Control
     public void AddClip(Track track, string path, MediaInfo info, double start)
     {
         if (_project == null) return;
-        BeginEdit?.Invoke(this, EventArgs.Empty);
 
+        var wasEmpty = _project.IsEmpty;
         var clip = new Clip
         {
             SourcePath = path,
@@ -846,6 +892,7 @@ public sealed class TimelineControl : Control
         clip.TimelineStart = track.FindFreeStart(clip.TimelineStart, clip.Duration);
         track.Clips.Add(clip);
         track.SortClips();
+        if (wasEmpty) ZoomToFit();
         SelectClip(clip.Id);
         Changed?.Invoke(this, EventArgs.Empty);
         Invalidate();
@@ -883,7 +930,7 @@ public sealed class TimelineControl : Control
         e.Effect = e.Data?.GetDataPresent(DataFormats.FileDrop) == true ? DragDropEffects.Copy : DragDropEffects.None;
     }
 
-    protected override void OnDragDrop(DragEventArgs e)
+    protected override async void OnDragDrop(DragEventArgs e)
     {
         base.OnDragDrop(e);
         if (_project == null) return;
@@ -894,10 +941,13 @@ public sealed class TimelineControl : Control
         var layoutHit = BuildLayout().FirstOrDefault(l => client.Y >= l.Lane.Top && client.Y <= l.Lane.Bottom);
         var preferred = layoutHit?.Track;
 
+        var project = _project;
+        var added = 0;
         foreach (var file in files)
         {
-            var info = MediaProbe.Probe(file);
-            if (info == null) continue;
+            var info = await MediaProbe.ProbeAsync(file);
+            if (IsDisposed || project != _project || (preferred != null && !project.Tracks.Contains(preferred))) return;
+            if (info == null || (!info.HasVideo && !info.HasAudio)) continue;
 
             Track? track = null;
             if (preferred != null)
@@ -910,9 +960,10 @@ public sealed class TimelineControl : Control
                 : _project.AudioTracks.FirstOrDefault() ?? _project.AddTrack(TrackKind.Audio);
 
             AddClip(track, file, info, dropTime);
-            dropTime = track.Duration;
+            added++;
+            dropTime = SelectedClip?.TimelineEnd ?? track.Duration;
         }
-        Changed?.Invoke(this, EventArgs.Empty);
+        StatusMessage?.Invoke(this, added > 0 ? $"已添加 {added} 个片段" : "素材无法读取，请检查格式及 FFmpeg 设置");
     }
 
     protected override bool IsInputKey(Keys keyData) => true;

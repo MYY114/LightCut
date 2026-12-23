@@ -13,6 +13,7 @@ public sealed class RenderOptions
     public string Preset { get; set; } = "veryfast";
     public int Crf { get; set; } = 20;
     public bool IncludeAudio { get; set; } = true;
+    public bool Overwrite { get; set; } = true;
 }
 
 public sealed class RenderProgressInfo
@@ -26,6 +27,7 @@ public sealed class RenderProgressInfo
 public sealed class RenderResult
 {
     public bool Success { get; set; }
+    public bool Cancelled { get; set; }
     public string Message { get; set; } = "";
     public string OutputPath { get; set; } = "";
     public string Log { get; set; } = "";
@@ -43,10 +45,10 @@ public static class RenderEngine
         var h = Math.Max(2, project.Height);
         if (preview)
         {
-            h = Math.Min(h, previewHeight);
+            h = Math.Clamp(previewHeight, 2, h);
             w = (int)Math.Round(project.Width * (h / (double)project.Height));
         }
-        return (MakeEven(w), MakeEven(h));
+        return (MakeEven(Math.Max(2, w)), MakeEven(h));
     }
 
     private static int MakeEven(int v) => v % 2 == 0 ? v : v + 1;
@@ -54,6 +56,29 @@ public static class RenderEngine
     public static async Task<RenderResult> RenderAsync(Project project, RenderOptions options,
         IProgress<RenderProgressInfo>? progress = null, CancellationToken token = default)
     {
+        // 在调用线程拍快照。后续探测和进程启动都不占用 UI 线程。
+        var snapshot = project.Clone();
+        try
+        {
+            return await Task.Run(() => RenderCoreAsync(snapshot, options, progress, token), token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return new RenderResult { Cancelled = true, Message = "渲染已取消。" };
+        }
+        catch (Exception ex)
+        {
+            return RenderResult.Fail("无法准备渲染：" + ex.Message);
+        }
+    }
+
+    private static async Task<RenderResult> RenderCoreAsync(Project project, RenderOptions options,
+        IProgress<RenderProgressInfo>? progress, CancellationToken token)
+    {
+        var outputPath = Path.GetFullPath(options.OutputPath);
+        if (project.UsesSource(outputPath)) return RenderResult.Fail("不能覆盖源素材，请另选输出文件。");
+        if (!string.Equals(Path.GetExtension(outputPath), ".mp4", StringComparison.OrdinalIgnoreCase))
+            return RenderResult.Fail("输出文件需要使用 .mp4 扩展名。");
         var validation = FilterGraphBuilder.Validate(project, out _);
         if (validation != null) return RenderResult.Fail(validation);
 
@@ -63,15 +88,12 @@ public static class RenderEngine
         var (width, height) = ComputeOutputSize(project, options.Preview, options.PreviewHeight);
         var fps = Math.Min(Math.Max(project.Fps, 1), 120);
 
-        var graph = FilterGraphBuilder.Build(project, width, height, fps, options.IncludeAudio);
-        var outputPath = Path.GetFullPath(options.OutputPath);
+        var graph = FilterGraphBuilder.Build(project, width, height, fps, options.IncludeAudio, token);
         var dir = Path.GetDirectoryName(outputPath);
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
         var tempGraph = Path.Combine(Path.GetTempPath(), "lightcut_graph_" + Guid.NewGuid().ToString("N") + ".txt");
-        File.WriteAllText(tempGraph, graph.Text, new UTF8Encoding(false));
-
-        var partPath = Path.ChangeExtension(outputPath, ".part.mp4");
+        var partPath = Path.Combine(dir!, $".lightcut-{Guid.NewGuid():N}.part.mp4");
         var args = new List<string>
         {
             "-y", "-hide_banner", "-nostdin", "-loglevel", "error",
@@ -110,6 +132,8 @@ public static class RenderEngine
 
         try
         {
+            token.ThrowIfCancellationRequested();
+            File.WriteAllText(tempGraph, graph.Text, new UTF8Encoding(false));
             var psi = new ProcessStartInfo(locator.FFmpegPath!)
             {
                 UseShellExecute = false,
@@ -140,33 +164,25 @@ public static class RenderEngine
                 try { if (!process.HasExited) process.Kill(true); } catch { }
             });
 
-            while (!process.StandardOutput.EndOfStream)
+            // 取消时由注册回调终止进程，等它释放文件后再清理临时输出。
+            while (await process.StandardOutput.ReadLineAsync().ConfigureAwait(false) is { } line)
             {
-                var line = await process.StandardOutput.ReadLineAsync(token).ConfigureAwait(false);
-                if (line == null) break;
-                if (token.IsCancellationRequested) break;
-                ParseProgressLine(line, graph.Duration, progress, ref lastReport);
+                if (!token.IsCancellationRequested) ParseProgressLine(line, graph.Duration, progress, ref lastReport);
             }
-
             await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-
-            if (token.IsCancellationRequested)
-            {
-                TryDelete(partPath);
-                return RenderResult.Fail("渲染已取消。", log.ToString());
-            }
+            token.ThrowIfCancellationRequested();
 
             if (process.ExitCode != 0)
             {
-                TryDelete(partPath);
                 var tail = TakeTail(log.ToString(), 6);
                 return RenderResult.Fail("FFmpeg 渲染失败（退出码 " + process.ExitCode + "）。\n" + tail, log.ToString());
             }
 
             if (!File.Exists(partPath)) return RenderResult.Fail("FFmpeg 没有产出文件。\n" + TakeTail(log.ToString(), 6), log.ToString());
 
-            if (File.Exists(outputPath)) File.Delete(outputPath);
-            File.Move(partPath, outputPath);
+            if (new FileInfo(partPath).Length == 0) return RenderResult.Fail("输出文件为空，未替换原文件。");
+            token.ThrowIfCancellationRequested();
+            File.Move(partPath, outputPath, options.Overwrite);
 
             progress?.Report(new RenderProgressInfo { Fraction = 1, OutputSeconds = graph.Duration, Stage = "完成" });
             return new RenderResult
@@ -181,17 +197,16 @@ public static class RenderEngine
         }
         catch (OperationCanceledException)
         {
-            TryDelete(partPath);
-            return RenderResult.Fail("渲染已取消。", log.ToString());
+            return new RenderResult { Cancelled = true, Message = "渲染已取消。", Log = log.ToString() };
         }
         catch (Exception ex)
         {
-            TryDelete(partPath);
             return RenderResult.Fail("渲染出错：" + ex.Message, log.ToString());
         }
         finally
         {
-            try { File.Delete(tempGraph); } catch { }
+            TryDelete(partPath);
+            TryDelete(tempGraph);
         }
     }
 

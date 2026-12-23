@@ -67,6 +67,16 @@ public sealed class Clip
         }
     }
 
+    // 让分割后的两段在存盘、重开时仍能保持原来的边界。
+    public static double MinimumSourceLength(double speed) => 0.04 * Math.Max(1, speed);
+
+    public bool CanSplitAt(double time)
+    {
+        var min = MinimumSourceLength(Speed);
+        var left = (time - TimelineStart) * Speed;
+        return Enabled && left >= min && SourceLength - left >= min;
+    }
+
     public Clip Clone()
     {
         var c = (Clip)MemberwiseClone();
@@ -103,16 +113,33 @@ public sealed class Track
     public double FindFreeStart(double desired, double length, string? ignoreId = null)
     {
         var start = Math.Max(0d, desired);
-        for (var guard = 0; guard < 512; guard++)
+        foreach (var clip in Clips.Where(c => c.Id != ignoreId).OrderBy(c => c.TimelineStart))
         {
-            var hit = Clips.Where(c => c.Id != ignoreId)
-                           .Where(c => c.TimelineStart < start + length - 1e-6 && c.TimelineEnd > start + 1e-6)
-                           .OrderBy(c => c.TimelineStart)
-                           .FirstOrDefault();
-            if (hit == null) return start;
-            start = hit.TimelineEnd;
+            if (clip.TimelineStart >= start + length - 1e-6) break;
+            if (clip.Intersects(start, start + length)) start = clip.TimelineEnd;
         }
         return start;
+    }
+
+    // 裁剪只改变被拖动的边，不能越过同轨邻居或时间线零点。
+    public void TrimStart(Clip clip, double originalStart, double originalIn, double delta)
+    {
+        var previousEnd = Clips.Where(c => c != clip && c.TimelineStart < originalStart)
+            .Select(c => c.TimelineEnd).DefaultIfEmpty(0).Max();
+        var lower = Math.Max(-originalIn / clip.Speed, previousEnd - originalStart);
+        var upper = (clip.OutPoint - Clip.MinimumSourceLength(clip.Speed) - originalIn) / clip.Speed;
+        var shift = Math.Clamp(delta, Math.Min(0, lower), Math.Max(0, upper));
+        clip.InPoint = Math.Max(0, originalIn + shift * clip.Speed);
+        clip.TimelineStart = Math.Max(0, originalStart + shift);
+    }
+
+    public void TrimEnd(Clip clip, double originalOut, double delta)
+    {
+        var nextStart = Clips.Where(c => c != clip && c.TimelineStart >= clip.TimelineStart)
+            .Select(c => c.TimelineStart).DefaultIfEmpty(double.PositiveInfinity).Min();
+        var upper = Math.Min(clip.SourceDuration, clip.InPoint + (nextStart - clip.TimelineStart) * clip.Speed);
+        var lower = clip.InPoint + Clip.MinimumSourceLength(clip.Speed);
+        clip.OutPoint = Math.Clamp(originalOut + delta * clip.Speed, Math.Min(lower, originalOut), Math.Max(upper, originalOut));
     }
 
     public Track Clone()
@@ -141,6 +168,7 @@ public sealed class Project
             double max = 0;
             foreach (var t in Tracks)
             {
+                if (!t.Enabled) continue;
                 var d = t.Duration;
                 if (d > max) max = d;
             }
@@ -155,7 +183,13 @@ public sealed class Project
     public IEnumerable<Track> AudioTracks => Tracks.Where(t => t.Kind == TrackKind.Audio);
 
     [JsonIgnore]
-    public bool IsEmpty => Tracks.All(t => t.Clips.Count == 0);
+    public bool IsEmpty => Duration <= 0;
+
+    public IEnumerable<string> SourcePaths() => Tracks.SelectMany(t => t.Clips)
+        .Select(c => c.SourcePath).Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase);
+
+    public bool UsesSource(string fullPath) => SourcePaths()
+        .Any(p => string.Equals(Path.GetFullPath(p), fullPath, StringComparison.OrdinalIgnoreCase));
 
     public static Project CreateDefault()
     {
@@ -167,11 +201,13 @@ public sealed class Project
 
     public Track AddTrack(TrackKind kind)
     {
-        var sameKind = Tracks.Count(t => t.Kind == kind) + 1;
+        var prefix = kind == TrackKind.Video ? "视频轨 " : "音频轨 ";
+        var sameKind = 1;
+        while (Tracks.Any(t => t.Name == prefix + sameKind)) sameKind++;
         var track = new Track
         {
             Kind = kind,
-            Name = (kind == TrackKind.Video ? "视频轨 " : "音频轨 ") + sameKind
+            Name = prefix + sameKind
         };
         Tracks.Add(track);
         return track;
@@ -196,7 +232,7 @@ public sealed class Project
     public Clip? FirstClipAt(double time)
     {
         // 优先视频轨
-        foreach (var t in Tracks.Where(t => t.Kind == TrackKind.Video))
+        foreach (var t in VideoTracks.Reverse().Where(t => t.Enabled))
             foreach (var c in t.Clips)
                 if (c.Enabled && time >= c.TimelineStart && time < c.TimelineEnd) return c;
         return null;

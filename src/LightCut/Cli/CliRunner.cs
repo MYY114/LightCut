@@ -170,6 +170,11 @@ public static class CliRunner
             return 1;
         }
 
+        if (string.Equals(Path.GetFullPath(projectPath), Path.GetFullPath(outputPath), StringComparison.OrdinalIgnoreCase))
+        {
+            Console.WriteLine("不能覆盖工程文件。");
+            return 1;
+        }
         var project = ProjectIO.Load(projectPath);
         var preview = options.ContainsKey("preview");
         var height = int.TryParse(options.GetValueOrDefault("height"), out var h) ? h : 480;
@@ -237,8 +242,8 @@ public static class CliRunner
         panel.Pause();
 
         Console.WriteLine($"media={panel.HasMedia} duration={panel.MediaDuration:0.###} maxPosition={maxPosition:0.###}");
+        var ok = panel.HasMedia && panel.MediaDuration > 0 && maxPosition > 0.4;
         form.Close();
-        var ok = panel.HasMedia && maxPosition > 0.4;
         Console.WriteLine(ok ? "播放测试: PASS" : "播放测试: FAIL");
         return ok ? 0 : 1;
     }
